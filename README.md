@@ -7,17 +7,28 @@ auto-**denies**, or **falls back to the user** when uncertain.
 
 ## Setup
 
-1. Add the published package to your global config
-   (`~/.config/opencode/opencode.jsonc`):
+1. Copy the plugin into the OpenCode plugins directory:
+
+   ```sh
+   mkdir -p ~/.config/opencode/plugins/opencode-auto-mode
+   cp -r src index.ts package.json ~/.config/opencode/plugins/opencode-auto-mode/
+   cd ~/.config/opencode/plugins/opencode-auto-mode && bun install
+   ```
+
+   The `package` field in the config is a **directory**, not a file — the
+   server resolves `<dir>/index.ts` and ignores package.json exports. The repo
+   ships that entrypoint, and it also ships `src/tui.tsx` for the status badge.
+
+2. Add the plugin to your global config (`~/.config/opencode/opencode.json`).
+   A ready-to-copy block is in `opencode.example.jsonc`:
 
    ```jsonc
    {
-     "$schema": "https://opencode.ai/config.json",
      "plugins": [
        {
-         "package": "@mellena1/opencode-auto-mode",
+         "package": "/home/lendra/.config/opencode/plugins/opencode-auto-mode",
          "options": {
-           "model": { "id": "<cheap-model-id>", "providerID": "<your-provider>" }
+           "model": { "id": "claude-haiku-4-5", "providerID": "devcode" }
          }
        }
      ]
@@ -57,7 +68,7 @@ no separate registration needed.
 
 ```jsonc
 {
-  "package": "@mellena1/opencode-auto-mode",
+  "package": "/home/lendra/.config/opencode/plugins/opencode-auto-mode",
   "options": {
     "model": { "id": "<cheap-model-id>", "providerID": "<your-provider>" },
     "review": "all",
@@ -220,7 +231,7 @@ so the badge stays active locally:
 // ~/.config/opencode/cli.json
 {
   "plugins": [
-    { "package": "@mellena1/opencode-auto-mode", "options": {} }
+    { "package": "/home/lendra/.config/opencode/plugins/opencode-auto-mode", "options": {} }
   ]
 }
 ```
@@ -242,6 +253,7 @@ For local development, point the package field at the local checkout:
 
 | File | Purpose |
 |------|---------|
+| `opencode.example.jsonc` | Ready-to-copy config block: plugin registration and options |
 | `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |

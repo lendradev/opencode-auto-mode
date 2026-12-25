@@ -1,0 +1,38 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Copy the "plugins" block below into your own config
+  // (~/.config/opencode/opencode.json, or cli.json for CLI-only setups).
+  //
+  // The package is a DIRECTORY, not a file: the server resolves
+  // <dir>/index.ts and ignores package.json exports. The repo ships that
+  // entrypoint, and it also ships src/tui.tsx for the status badge.
+  "plugins": [
+    {
+      "package": "/home/lendra/.config/opencode/plugins/opencode-auto-mode",
+      "options": {
+        // The cheap model that reviews each permission request.
+        // Omit "model" to use your location's default model.
+        "model": { "id": "claude-haiku-4-5", "providerID": "devcode" },
+
+        // "all" reviews every evaluation that reaches the reviewer,
+        // including ones OpenCode would silently allow.
+        // "prompts" reviews only the ones already set to ask - cheaper.
+        "review": "all",
+
+        // Auto-allow edit/write when every target is inside the session's
+        // project directory. Set false to send every edit to the reviewer.
+        "allowInProjectEdits": true,
+
+        // How much of each rule goes into the prompt.
+        // "full" (default) - the whole rule.
+        // "compact" - the name and the condition only.
+        // "titles" - the name only. Cheapest, but drops the conditions.
+        "ruleDetail": "full"
+      }
+    }
+  ],
+
+  // The fallback rule: it keeps the prompt up when the plugin is disabled,
+  // and it is what the plugin's tier 1 auto-allows override.
+  "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }]
+}
