@@ -20,7 +20,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.0.14"
+    "@opencode/plugin": "2.6.7"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.5.10",

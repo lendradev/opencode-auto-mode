@@ -116,5 +116,12 @@ export function classify(
     return { tier: "review", reason: "network fetch to external URL" };
   }
 
+  // **A Code Mode program is one action.** The program itself is judged by
+  // the program review, before it runs - so a request that only carries the
+  // program's tools is not judged a second time.
+  if (action === "execute") {
+    return { tier: "review", reason: "Code Mode program needs intent review" };
+  }
+
   return { tier: "review", reason: `action '${action}' needs review` };
 }

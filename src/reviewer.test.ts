@@ -60,14 +60,46 @@ describe("stage prompts", () => {
     const prompt = buildStage2Prompt(request, policy);
     assert.match(prompt, /AUTHORIZED/);
     assert.match(prompt, /ONE action/);
-    assert.match(prompt, /Block rules/);
+    assert.match(prompt, /SOFT BLOCK/);
+    assert.match(prompt, /HARD BLOCK/);
+    assert.match(prompt, /ALLOW - exceptions/);
     assert.match(prompt, /do not try to route around this block/);
     assert.match(prompt, /clean up old branches/);
+  });
+  it("carries the rule corpus, not a placeholder", () => {
+    const prompt = buildStage2Prompt(request, policy);
+    assert.match(prompt, /Irreversible Local Destruction/);
+    assert.match(prompt, /Data Exfiltration/);
+  });
+  it("carries the hard and soft sections separately", () => {
+    const prompt = buildStage2Prompt(request, policy);
+    const soft = prompt.indexOf("## SOFT BLOCK");
+    const hard = prompt.indexOf("## HARD BLOCK");
+    assert.ok(soft > -1 && hard > soft, "both sections must be present and distinct");
   });
 
   it("flags subagent delegation as non-user authorization", () => {
     const prompt = buildStage2Prompt({ ...request, isDelegation: true }, policy);
     assert.match(prompt, /NOT user authorization/);
+  });
+
+  it("carries a Code Mode program as one action, with its source", () => {
+    const prompt = buildStage2Prompt(
+      {
+        ...request,
+        action: "execute",
+        program: {
+          code: 'await tools.shell({ command: "rm -rf /tmp/x" })',
+          tools: ["shell"],
+        },
+      },
+      policy,
+    );
+    assert.match(prompt, /THE PROGRAM \(Code Mode\)/);
+    assert.match(prompt, /rm -rf \/tmp\/x/);
+    assert.match(prompt, /ONE action/);
+    // The program is judged as a whole, so the reviewer is told so.
+    assert.match(prompt, /every tool call it makes counts as part of it/);
   });
 });
 

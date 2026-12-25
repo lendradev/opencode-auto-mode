@@ -4,6 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { emptyCounters, readCounters, type Counters } from "./stats.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
@@ -312,11 +313,47 @@ export default Plugin.define({
       ),
     });
 
+    // Per-session counters, read from the file the server plugin writes.
+    const [counters, setCounters] = createSignal<Counters>(emptyCounters());
+
+    const refreshCounters = () => {
+      try {
+        const route = ctx.ui.router.current();
+        setCounters(route.type === "session" ? readCounters(route.sessionID) : emptyCounters());
+      } catch {
+        setCounters(emptyCounters());
+      }
+    };
+
+    refreshCounters();
+    const counterTimer = setInterval(refreshCounters, POLL_MS);
+
+    const disposeStats = ctx.ui.slot({
+      prepend: "sidebar.content",
+      render: () => {
+        const value = counters();
+        const total = value.tier1 + value.tier2 + value.tier3;
+        if (total === 0) return null;
+        return (
+          <box flexDirection="column" gap={0}>
+            <text fg="gray">{`🛡 ${total} auto-mode decisions`}</text>
+            <text fg="green">{`  ✓ ${value.allowed} allowed`}</text>
+            <text fg="red">{`  ✗ ${value.denied} blocked`}</text>
+            <text fg="yellow">{`  ⚠ ${value.escalated} escalated`}</text>
+            <text fg="cyan">{`  T1 ${value.tier1} · T2 ${value.tier2} · T3 ${value.tier3}`}</text>
+            {value.cached > 0 && <text fg="cyan">{`  ⚡ ${value.cached} cached`}</text>}
+          </box>
+        );
+      },
+    });
+
     return () => {
       for (const unsub of unsubs) unsub();
       abort.abort();
       clearInterval(poll);
+      clearInterval(counterTimer);
       disposeBadge();
+      disposeStats();
     };
   },
 });
