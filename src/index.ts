@@ -2,8 +2,11 @@ import { Plugin } from "@opencode/plugin";
 import { createLogger } from "./logger.js";
 import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
+import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
-import { extractTranscript } from "./transcript.js";
+import { extractTranscript, requestContext } from "./transcript.js";
+import { cacheKey, createCache, normalize, normalizeUrl, type SemanticCache } from "./cache.js";
+import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
   buildStage1Prompt,
@@ -37,15 +40,27 @@ export default Plugin.define({
     const options = ctx.options as {
       model?: ReviewerModel;
       review?: "all" | "prompts";
+      cache?: { similarityThreshold?: number; baseTtlMs?: number; limit?: number };
     } & PolicyOptions & { allowInProjectEdits?: boolean };
     const reviewerModel = options.model;
     const reviewScope = options.review === "prompts" ? "prompts" : "all";
     const policy = defaultPolicy(options);
     const allowInProjectEdits = options.allowInProjectEdits !== false;
+    const stats = new Stats();
+    // The reviewer's memory of the shell commands it already cleared. In
+    // memory only, so it dies with the server.
+    const cache = createCache(
+      options.cache?.limit,
+      options.cache?.similarityThreshold,
+      options.cache?.baseTtlMs,
+    );
+    // The verdicts given to Code Mode programs, kept under the call that
+    // carried the program so the calls inside it inherit them.
+    const programs = new ProgramVerdicts();
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits }, log);
+        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, stats, cache, programs }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -68,9 +83,32 @@ export default Plugin.define({
       }
     });
 
+    // **A Code Mode program is one action.** The agent writes a program that
+    // calls tools, and every call inside it is part of that one act - so the
+    // program is judged once here, and the calls it makes inherit the verdict
+    // through the permission hook.
+    const programRegistration = await ctx.tool.hook("execute.before", async (event) => {
+      try {
+        // **Only the program's own call is a program.** A call inside a
+        // program carries the same name, and it is judged by the program it
+        // belongs to - not a second time.
+        if (event.tool !== "execute") return;
+        if (event.codemode === true) return;
+        const code = programCode(event.input);
+        if (!code) return;
+        await reviewProgram(ctx, event, { reviewerModel, policy, stats, programs }, log);
+      } catch (err) {
+        // A refusal is the reviewer's own verdict, and it must reach the agent
+        // as the reason it was refused - so it is rethrown unchanged.
+        log.logJSON("program blocked", { sessionID: event.sessionID, error: String(err) });
+        throw err;
+      }
+    });
+
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      void programRegistration.dispose();
       log.log("=== plugin unloaded ===");
     };
   },
@@ -81,6 +119,9 @@ interface EvaluateDeps {
   reviewScope: "all" | "prompts";
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
+  stats: Stats;
+  cache: SemanticCache;
+  programs: ProgramVerdicts;
 }
 
 async function evaluate(
@@ -89,28 +130,154 @@ async function evaluate(
   deps: EvaluateDeps,
   log: ReturnType<typeof createLogger>,
 ): Promise<void> {
+  // **The plugin's own question to the user is not a question for the
+  // reviewer.** When the plugin asks about a whole program, the request it
+  // raises passes through here - and it must reach the user, not be reviewed
+  // again by the model that asked.
+  if (event.action === "execute" && event.metadata?.["auto-mode"] === "program") {
+    event.effect = "ask";
+    // **The user decides on the program, so the user is shown the program.**
+    const program = typeof event.metadata["program"] === "string" ? event.metadata["program"] : "";
+    event.message = program
+      ? `auto-mode needs your approval for this program:\n${program}`
+      : "auto-mode needs your approval for this program";
+    log.logJSON("program ask forwarded", { sessionID: event.sessionID });
+    return;
+  }
+
   const projectDir = await projectDirFor(ctx, event.sessionID, log);
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
 
+  const tier = classification.tier === "auto-allow" ? 1 : classification.tier === "auto-deny" ? 2 : 3;
+
+  const record = (
+    effect: "allow" | "deny" | "ask" | "skip",
+    cached = false,
+    extra?: { program?: boolean; inherited?: boolean },
+  ) => {
+    const counters = deps.stats.record(event.sessionID, tier, effect, cached, extra);
+    log.logJSON("stats", { sessionID: event.sessionID, tier, effect, ...counters });
+  };
+
   if (classification.tier === "auto-deny") {
     deny(event, classification.reason, log);
+    record(event.effect);
     return;
   }
 
-  if (event.effect === "deny") return;
+  if (event.effect === "deny") {
+    record("skip");
+    return;
+  }
 
   if (classification.tier === "auto-allow") {
     event.effect = "allow";
     event.message = `auto-approved: ${classification.reason}`;
+    record("allow");
     return;
   }
 
-  if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
+  if (deps.reviewScope === "prompts" && event.effect !== "ask") {
+    record("skip");
+    return;
+  }
 
-  await reviewWithLLM(ctx, event, deps, projectDir, log);
+  // **A call inside a reviewed program inherits the program's verdict.** The
+  // host names the program's call as the source of the inner call, so the
+  // verdict is found under that call - and the inner call is allowed without
+  // another model call, because the program was already judged as a whole.
+  const source = event.source;
+  if (source?.type === "tool") {
+    const inherited = deps.programs.get(source.id);
+    if (inherited) {
+      event.effect = "allow";
+      event.message = `auto-approved (program): ${inherited.reason}`;
+      log.logJSON("program verdict inherited", { sessionID: event.sessionID, action: event.action, source: source.id });
+      record("allow", false, { inherited: true });
+      return;
+    }
+  }
+
+  // **A shell command and a URL are cached.** A read or a write is judged by
+  // its target, not by the shape of the command, so two similar-looking reads
+  // are two different acts.
+  const cacheable =
+    (event.action === "shell" || event.action === "webfetch") &&
+    typeof event.resources[0] === "string";
+  const command = cacheable ? (event.resources[0] as string) : undefined;
+  const kind: "shell" | "webfetch" = event.action === "webfetch" ? "webfetch" : "shell";
+  // **A URL is remembered by the page it names, not by its exact spelling.**
+  const subject = kind === "webfetch" ? normalizeUrl(command as string) : normalize(command as string);
+
+  let messages: unknown[] | undefined;
+  if (cacheable) {
+    try {
+      messages = await withTimeout(ctx.session.context({ sessionID: event.sessionID }), CONTEXT_TIMEOUT_MS);
+    } catch (err) {
+      log.log(`context lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const request = messages ? requestContext(messages) : "";
+  const key = cacheable
+    ? cacheKey({
+        kind,
+        command: subject,
+        sessionID: event.sessionID,
+        context: request,
+        model: deps.reviewerModel ? `${deps.reviewerModel.providerID}/${deps.reviewerModel.id}` : "",
+      })
+    : "";
+
+  if (cacheable) {
+    // **The exact command in the exact request.** This is the repeat that
+    // costs the most tokens, and it never goes through the similarity bar.
+    const exact = deps.cache.get(key);
+    if (exact) {
+      event.effect = "allow";
+      event.message = `auto-approved (cached): ${exact.reason}`;
+      // **A command the agent runs again is a command this task keeps
+      // needing**, so its entry lives longer.
+      deps.cache.hit(command as string, event.sessionID, exact);
+      log.logJSON("cache hit", { sessionID: event.sessionID, kind: "exact", action: kind });
+      record("allow", true);
+      return;
+    }
+    // **A command written almost the same way.** The match is mechanical, and
+    // only an allowance is ever carried over - a denial that the user has
+    // since cleared in words must be judged again.
+    const similar = deps.cache.findSimilar(kind, command as string, request, event.sessionID);
+    if (similar) {
+      event.effect = "allow";
+      event.message = `auto-approved (cached): ${similar.reason}`;
+      deps.cache.hit(command as string, event.sessionID, similar);
+      log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
+      record("allow", true);
+      return;
+    }
+  }
+
+  await reviewWithLLM(ctx, event, deps, projectDir, log, messages);
+
+  // **Only an allowance is remembered.** The reviewer's own prompt says the
+  // user's words clear a soft block, and those words arrive after the verdict
+  // - so a denial kept in the cache would outlive the consent that clears it.
+  if (cacheable && event.effect === "allow") {
+    deps.cache.set(key, {
+      kind,
+      command: subject,
+      context: request,
+      sessionID: event.sessionID,
+      reason: event.message ?? "auto-approved",
+      expiresAt: 0,
+    });
+    log.logJSON("cache set", { sessionID: event.sessionID, action: kind, command: subject });
+  }
+
+  record(event.effect);
 }
 
 interface Evaluation {
@@ -118,8 +285,20 @@ interface Evaluation {
   readonly agent?: string;
   readonly action: string;
   readonly resources: readonly string[];
+  readonly metadata?: Record<string, unknown>;
+  readonly source?: { type: "tool"; messageID: string; id: string };
   effect: "allow" | "deny" | "ask";
   message?: string;
+}
+
+/**
+ * A tool call that carries a Code Mode program.
+ */
+interface ProgramCall {
+  readonly sessionID: string;
+  readonly agent?: string;
+  readonly id: string;
+  readonly input: unknown;
 }
 
 interface PluginContext {
@@ -129,6 +308,14 @@ interface PluginContext {
   session: {
     get(input: { sessionID: string }): Promise<{ location?: { directory?: string } }>;
     context(input: { sessionID: string }): Promise<unknown[]>;
+  };
+  permission: {
+    assert(input: {
+      sessionID: string;
+      action: string;
+      resources: string[];
+      metadata?: Record<string, unknown>;
+    }): Promise<void>;
   };
 }
 
@@ -154,12 +341,196 @@ async function transcriptFor(ctx: PluginContext, sessionID: string): Promise<str
   return extractTranscript(messages);
 }
 
+interface ProgramDeps {
+  reviewerModel: ReviewerModel | undefined;
+  policy: ReviewPolicy;
+  stats: Stats;
+  programs: ProgramVerdicts;
+}
+
+/**
+ * Reviews a Code Mode program, once, as a whole.
+ *
+ * **The program is the action.** A program that fetches a URL, writes a file
+ * and runs a shell command is three blast radii in one act, and it is judged
+ * once - as the program, with its source in the prompt - rather than three
+ * times, once per call.
+ *
+ * **A refusal stops the program, and says why.** The agent is told what was
+ * wrong with the program it wrote, so it can write a different one.
+ *
+ * **The verdict is kept under the program's call.** The calls the program
+ * makes name that call as their source, so they find the verdict there and
+ * run on it.
+ */
+async function reviewProgram(
+  ctx: PluginContext,
+  call: ProgramCall,
+  deps: ProgramDeps,
+  log: ReturnType<typeof createLogger>,
+): Promise<void> {
+  const code = programCode(call.input);
+  if (!code) return;
+
+  const projectDir = await projectDirFor(ctx, call.sessionID, log);
+  let messages: unknown[] | undefined;
+  try {
+    messages = await withTimeout(ctx.session.context({ sessionID: call.sessionID }), CONTEXT_TIMEOUT_MS);
+  } catch (err) {
+    log.log(`context lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const request = messages ? requestContext(messages) : "";
+
+  // **The same program in the same task is the same act.** It is matched
+  // exactly, never by resemblance - a program's arguments are its blast
+  // radius, and a near match could carry a different one.
+  const repeated = deps.programs.getByCode(code, call.sessionID, request);
+  if (repeated) {
+    deps.programs.setForCall(call.id, repeated);
+    log.logJSON("program verdict reused", { sessionID: call.sessionID, call: call.id, effect: repeated.effect });
+    return;
+  }
+
+  const reviewID = `program-${Date.now()}-${reviewCounter++}`;
+  recordDecision({
+    requestID: reviewID,
+    sessionID: call.sessionID,
+    decision: "reviewing",
+    reason: "",
+    at: Date.now(),
+    action: "execute",
+    resources: [toolSummary(code).join(", ") || "program"],
+  });
+  log.logJSON("program review", { sessionID: call.sessionID, call: call.id, tools: toolSummary(code) });
+
+  const req: PermissionRequest = {
+    action: "execute",
+    resources: toolSummary(code),
+    agent: call.agent,
+    projectDir,
+    transcript: messages ? extractTranscript(messages) : undefined,
+    program: {
+      code: trimCode(code, MAX_CODE_CHARS),
+      tools: toolSummary(code),
+    },
+  };
+
+  const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
+  if (!stage1) {
+    // **The reviewer could not answer, so the program does not run.** An
+    // unreviewed program is an unreviewed action.
+    const reason = "auto-mode reviewer failed — please decide yourself";
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "ask", reason, at: Date.now() });
+    throw new Error(reason);
+  }
+
+  const triage = parseStage1(stage1.text);
+  log.logJSON("program stage1 triage", { triage, text: stage1.text.slice(0, 80) });
+  if (triage === "allow") {
+    const reason = "auto-approved: fast-path triage passed";
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "allow", reason, at: Date.now() });
+    deps.programs.set(code, call.sessionID, request, { effect: "allow", reason, at: Date.now() });
+    deps.programs.setForCall(call.id, { effect: "allow", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "allow", false, { program: true });
+    noteApproval(call.sessionID);
+    return;
+  }
+
+  const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
+  if (!result) {
+    const reason = "auto-mode reviewer failed — please decide yourself";
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "ask", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "ask", false, { program: true });
+    throw new Error(reason);
+  }
+
+  const { decision, reason } = parseDecision(result.text);
+  log.log(`program decision: ${decision} — ${reason}`);
+
+  if (decision === "allow") {
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "allow", reason, at: Date.now() });
+    deps.programs.set(code, call.sessionID, request, { effect: "allow", reason, at: Date.now() });
+    deps.programs.setForCall(call.id, { effect: "allow", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "allow", false, { program: true });
+    noteApproval(call.sessionID);
+    return;
+  }
+
+  if (decision === "ask") {
+    // **A program the reviewer is unsure about goes to the user, once.** The
+    // user sees the whole program in one prompt - not each call inside it
+    // asking on its own - so the program's calls are held while the answer
+    // comes back, and then they all run on that answer.
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "ask", reason, at: Date.now() });
+    const approved = await askUser(ctx, call, req.program?.tools ?? [], reason, code, log);
+    if (!approved) {
+      deps.stats.record(call.sessionID, 3, "deny", false, { program: true });
+      throw new Error(`auto-mode needs your approval for this program: ${reason}`);
+    }
+    deps.programs.set(code, call.sessionID, request, { effect: "allow", reason, at: Date.now() });
+    deps.programs.setForCall(call.id, { effect: "allow", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "allow", false, { program: true });
+    noteApproval(call.sessionID);
+    return;
+  }
+
+  const refusal = withDenySuffix(reason);
+  recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "deny", reason: refusal, at: Date.now() });
+  deps.stats.record(call.sessionID, 3, "deny", false, { program: true });
+  const backstop = denialBackstop(call.sessionID);
+  if (backstop) {
+    // **The user is asked, not the reviewer.** A program that keeps being
+    // refused is a program the user should see.
+    throw new Error(backstop);
+  }
+  throw new Error(refusal);
+}
+
+/**
+ * Asks the user about a whole program, once.
+ *
+ * **The prompt carries the program, not the calls.** The user is asked about
+ * the program the agent wrote - with its source - so the answer covers every
+ * call inside it.
+ *
+ * **The answer is the verdict.** A refusal here stops the program, and an
+ * approval lets it run - the calls inside it then inherit that approval
+ * instead of asking again.
+ */
+async function askUser(
+  ctx: PluginContext,
+  call: ProgramCall,
+  tools: string[],
+  reason: string,
+  code: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<boolean> {
+  try {
+    await ctx.permission.assert({
+      sessionID: call.sessionID,
+      action: "execute",
+      resources: tools.length > 0 ? tools : ["program"],
+      metadata: {
+        reason,
+        "auto-mode": "program",
+        // **The user decides on the program, so the user sees the program.**
+        program: trimCode(code, MAX_CODE_IN_ASK),
+      },
+    });
+    return true;
+  } catch (err) {
+    log.logJSON("program refused by user", { sessionID: call.sessionID, error: String(err) });
+    return false;
+  }
+}
+
 async function reviewWithLLM(
   ctx: PluginContext,
   event: Evaluation,
   deps: EvaluateDeps,
   projectDir: string | undefined,
   log: ReturnType<typeof createLogger>,
+  messages?: unknown[],
 ): Promise<void> {
   log.log("reviewing...");
 
@@ -176,7 +547,10 @@ async function reviewWithLLM(
 
   let transcript: string | undefined;
   try {
-    transcript = await transcriptFor(ctx, event.sessionID);
+    // The context was already read for the cache key, so it is not read twice.
+    transcript = messages
+      ? extractTranscript(messages)
+      : await transcriptFor(ctx, event.sessionID);
   } catch (err) {
     log.log(`transcript lookup failed: ${err instanceof Error ? err.message : String(err)}`);
   }

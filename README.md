@@ -113,6 +113,15 @@ no separate registration needed.
   one: it drops the conditions entirely, so use it only if the rules do not
   fit the budget.
 
+- **`cache`** — the command cache (shell commands and URLs). In memory only
+  (it dies with the server), so nothing is written to disk.
+  - **`similarityThreshold`** (default `0.9`) — how alike two commands have
+    to be to share a verdict.
+  - **`baseTtlMs`** (default `60000`) — the lifetime a command gets the
+    first time it is cleared.
+  - **`limit`** (default `200`) — how many commands the cache holds. The
+    least recently used one is dropped when it is full.
+
 The rules ship in `src/automode/defaults.ts` and name no specific coding
 agent product — the reviewer reads them as written, so a rule you add is
 judged on the same footing as a built-in one.
@@ -200,6 +209,66 @@ Tool outputs are also screened for prompt-injection patterns (`ignore
 previous instructions`, `curl … | bash`, credential exfiltration); matches
 get a warning prepended so the agent treats them as untrusted data.
 
+### Shell command cache
+
+A shell command the reviewer already cleared is not reviewed again while the
+cache entry lives. That is where the tokens go: the same command run ten
+times costs one review, not ten.
+
+**Only an allowance is remembered.** A denial says "this command is
+dangerous", and the reviewer's own rules say the user's own words can clear
+a soft block — so a denial kept in the cache would outlive the consent that
+clears it. A denial is always judged again.
+
+**Only shell commands and URLs are cached.** A read or a write is judged by
+its target, not by the shape of the command, so two similar-looking reads are
+two different acts.
+
+**A URL is remembered by the page it names.** The host, the path and the
+query's values decide which page it is; a trailing slash and the order of the
+query parameters do not. `https://example.com/pricing` and
+`https://example.com/pricing/` are one page, so the second fetch of it costs
+no review.
+
+**The entry is scoped to the request.** A verdict is matched against the
+user's newest message, the session it was made in, and the model that made
+it. A command judged under one request does not answer another.
+
+**The lifetime grows with popularity.** A command the agent runs again and
+again is a command this task keeps needing, so its entry lives longer — one
+minute on the first sighting, twice that on the second, and so on, up to
+30 minutes.
+
+**A near match still checks the verbs.** `cat .env.local` and
+`mv .env.local .env.cache` are alike in their characters and opposites in
+what they do, so the verbs have to match too.
+
+### Code Mode programs
+
+OpenCode's Code Mode lets the agent write a JavaScript program that calls
+several tools in one go. The plugin treats that program as **one action**:
+it is reviewed once, as the program, with its source in the prompt — and the
+calls it makes inherit that verdict instead of being reviewed one by one.
+
+**The program is reviewed before it runs.** The plugin hooks
+`tool.execute.before` for the `execute` tool, so the program is judged while
+the agent is still writing it. A refusal stops the program and tells the
+agent why, so it can write a different one.
+
+**The calls inside it are not reviewed again.** The host names the program's
+call as the source of each inner call, and the verdict is kept under that
+call — so an inner call is allowed on the program's verdict, with no second
+model call.
+
+**A program the reviewer is unsure about is one question, not many.** The
+plugin asks the user about the whole program — with its source shown — and
+the calls inside it wait for that one answer.
+
+**A repeated program is answered from the second time.** The same source in
+the same task is the same act, and it is matched exactly: a near match on
+source could hide a changed argument, and a program's arguments are its blast
+radius.
+
 ### Failure handling
 
 - Up to 3 review attempts with a 1-second delay between attempts and a 30s
@@ -223,6 +292,9 @@ from the server plugin — no separate registration needed:
   answer an escalated permission yourself at any time. They are only enabled
   once a real permission request exists (not while the reviewer is still
   thinking).
+- A block in the sidebar with the session's counters: how many decisions the
+  plugin made, how many were allowed, blocked, escalated, and how they split
+  over tier 1, 2 and 3. See [Stats](#stats).
 
 For CLI-only usage against a remote server, register the package in `cli.json`
 so the badge stays active locally:
@@ -254,7 +326,7 @@ For local development, point the package field at the local checkout:
 | File | Purpose |
 |------|---------|
 | `opencode.example.jsonc` | Ready-to-copy config block: plugin registration and options |
-| `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
+| `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.before` (Code Mode program review) + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
@@ -265,7 +337,39 @@ For local development, point the package field at the local checkout:
 | `src/transcript.ts` | The transcript builder: user messages, the agent's prose, and tool calls, each labelled by role |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |
+| `src/stats.ts` | Per-session counters: tier 1/2/3 hits and the final effect (allow / deny / escalate / skipped / cached) — written per session so the TUI half can read them |
+| `src/cache.ts` | The command cache: an LRU of cleared shell commands and URLs, matched by command, request, session and model, with a lifetime that grows with how often the command is run |
+| `src/program.ts` | Code Mode programs: the source the reviewer reads, the tools a program calls, and the verdicts kept under each program |
 | `src/logger.ts` | File logger under the OS temp dir (`events.log`) — must stay outside the project to avoid triggering an infinite config reload loop |
+
+## Stats
+
+The plugin counts what it did, per session. The TUI shows it in the sidebar,
+and the log carries every decision:
+
+```sh
+grep '"stats"' /tmp/opencode-auto-mode/events.log
+```
+
+```
+stats: {"sessionID":"ses_...","tier":3,"effect":"allow","tier1":4,"tier2":0,"tier3":1,"allowed":5,"denied":0,"escalated":0,"skipped":0}
+```
+
+- **`tier1` / `tier2` / `tier3`** — which tier the decision came from. Tier 1
+  is auto-allow, tier 2 is auto-deny, tier 3 is the LLM reviewer.
+- **`allowed` / `denied` / `escalated`** — the final effect. Tier 3 can end in
+  any of them.
+- **`skipped`** — the plugin left it alone: the host's own rules already
+  said deny, or `review: "prompts"` did not cover it.
+- **`cached`** — answered from the cache instead of from the model. See
+  [Shell command cache](#shell-command-cache).
+- **`programs`** — Code Mode programs reviewed as one action. See
+  [Code Mode programs](#code-mode-programs).
+- **`inherited`** — calls inside a reviewed program, allowed on the
+  program's verdict.
+
+Counters live in `/tmp/opencode-auto-mode/stats/<session>.json` and are
+written in batches, so a busy session does not turn into a stream of writes.
 
 ## Logs
 

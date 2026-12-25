@@ -156,3 +156,20 @@ export function extractTranscript(messages: unknown[]): string {
   }
   return kept.join("\n\n");
 }
+
+/**
+ * The request the agent is working on: the user's newest message.
+ *
+ * **The newest user message is the request.** It is what the command in front
+ * of the reviewer is for, and it does not move while the agent works on it -
+ * so a verdict made under it can be reused for the rest of the task.
+ *
+ * **The whole transcript would never hit.** A context built from the
+ * transcript changes every time the agent narrates something, and a cache
+ * compared against it would never answer a second time.
+ */
+export function requestContext(messages: unknown[]): string {
+  const turns = collectTurns(messages);
+  const users = turns.filter((turn) => turn.role === "user");
+  return users.at(-1)?.text.trim() ?? "";
+}

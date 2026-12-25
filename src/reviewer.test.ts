@@ -82,6 +82,25 @@ describe("stage prompts", () => {
     const prompt = buildStage2Prompt({ ...request, isDelegation: true }, policy);
     assert.match(prompt, /NOT user authorization/);
   });
+
+  it("carries a Code Mode program as one action, with its source", () => {
+    const prompt = buildStage2Prompt(
+      {
+        ...request,
+        action: "execute",
+        program: {
+          code: 'await tools.shell({ command: "rm -rf /tmp/x" })',
+          tools: ["shell"],
+        },
+      },
+      policy,
+    );
+    assert.match(prompt, /THE PROGRAM \(Code Mode\)/);
+    assert.match(prompt, /rm -rf \/tmp\/x/);
+    assert.match(prompt, /ONE action/);
+    // The program is judged as a whole, so the reviewer is told so.
+    assert.match(prompt, /every tool call it makes counts as part of it/);
+  });
 });
 
 describe("withDenySuffix", () => {
