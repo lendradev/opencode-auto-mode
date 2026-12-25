@@ -60,9 +60,22 @@ describe("stage prompts", () => {
     const prompt = buildStage2Prompt(request, policy);
     assert.match(prompt, /AUTHORIZED/);
     assert.match(prompt, /ONE action/);
-    assert.match(prompt, /Block rules/);
+    assert.match(prompt, /SOFT BLOCK/);
+    assert.match(prompt, /HARD BLOCK/);
+    assert.match(prompt, /ALLOW - exceptions/);
     assert.match(prompt, /do not try to route around this block/);
     assert.match(prompt, /clean up old branches/);
+  });
+  it("carries the rule corpus, not a placeholder", () => {
+    const prompt = buildStage2Prompt(request, policy);
+    assert.match(prompt, /Irreversible Local Destruction/);
+    assert.match(prompt, /Data Exfiltration/);
+  });
+  it("carries the hard and soft sections separately", () => {
+    const prompt = buildStage2Prompt(request, policy);
+    const soft = prompt.indexOf("## SOFT BLOCK");
+    const hard = prompt.indexOf("## HARD BLOCK");
+    assert.ok(soft > -1 && hard > soft, "both sections must be present and distinct");
   });
 
   it("flags subagent delegation as non-user authorization", () => {

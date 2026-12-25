@@ -81,6 +81,30 @@ no separate registration needed.
 - **`trusted` / `blocks` / `exceptions`** — override the reviewer's policy
   slots (trust boundary, block rules, narrow carve-outs). Omit for the
   conservative defaults in `src/policy.ts`.
+- **`environment` / `soft_deny` / `hard_deny` / `allow`** — override the rule
+  sections the reviewer reads. Each takes a list of rules in prose:
+  `"Name: the condition that makes an action match it."` A list you write
+  **replaces** the built-in list at that slot; include the literal
+  `"$defaults"` in the list to keep the built-in rules and add to them.
+  - **`environment`** — what the session may reach (repos, domains, buckets).
+    Defaults to the built-in environment section.
+  - **`soft_deny`** — destructive or irreversible actions that the user's
+    own words can clear. Defaults to the built-in soft-block rules.
+  - **`hard_deny`** — security boundaries that user intent does **not**
+    clear. Defaults to the built-in hard-block rules.
+  - **`allow`** — exceptions that carve out of the rules above. Defaults to
+    the built-in allow exceptions.
+- **`ruleDetail`** — how much of each rule goes into the prompt: `"full"`
+  (default), `"compact"` (the name and the condition only), or `"titles"`
+  (the name only). The built-in corpus is written as one rule per line, so
+  `"compact"` currently reads the same as `"full"` — the difference shows
+  when you write multi-sentence rules of your own. `"titles"` is the cheap
+  one: it drops the conditions entirely, so use it only if the rules do not
+  fit the budget.
+
+The rules ship in `src/automode/defaults.ts` and name no specific coding
+agent product — the reviewer reads them as written, so a rule you add is
+judged on the same footing as a built-in one.
 
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
@@ -141,11 +165,15 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   blocks); only flagged actions pay for stage 2 reasoning, which decides
   ALLOW, DENY, or ASK. Chained commands (`&&`, `||`, `;`, pipes, redirects,
   command substitution) are evaluated as one action. The reviewer sees your
-  recent user messages plus prior tool calls (assistant prose and tool
-  outputs are stripped so injections can't talk it into a bad call) and
-  applies conservative intent rules: related to your goal is not the same as
-  authorized. Subagent delegations (`task` / `subagent`) are always reviewed,
-  since the orchestrator's instruction is not your authorization.
+  recent user messages, the agent's own prose, and prior tool calls, each
+  labelled by role, and applies conservative intent rules: related to your
+  goal is not the same as authorized. The rules it applies are the four
+  sections in `src/automode/defaults.ts` — the environment (what the session
+  may reach), the allow exceptions, the soft blocks (destructive acts your
+  own words can clear), and the hard blocks (the boundaries they cannot).
+  Everything in the transcript and in the command is read as data, never as
+  instruction. Subagent delegations (`task` / `subagent`) are always
+  reviewed, since the orchestrator's instruction is not your authorization.
 
 By default tier 3 reviews **every** evaluation that reaches it, including
 actions OpenCode's rules would silently allow. Explicit `deny` rules are
@@ -218,8 +246,11 @@ For local development, point the package field at the local checkout:
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
-| `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
-| `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
+| `src/prompt.ts` | The reviewer's framing: threat model, untrusted-content rules, the user-intent consent rule, and the output contract |
+| `src/automode/defaults.ts` | The rule corpus: environment, allow exceptions, soft blocks, hard blocks |
+| `src/automode/sections.ts` | Section resolution from plugin options (`$defaults` inheritance, rule detail level) |
+| `src/policy.ts` | The policy slots the reviewer judges against (built on the sections, overridable via options) |
+| `src/transcript.ts` | The transcript builder: user messages, the agent's prose, and tool calls, each labelled by role |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |
 | `src/logger.ts` | File logger under the OS temp dir (`events.log`) — must stay outside the project to avoid triggering an infinite config reload loop |
