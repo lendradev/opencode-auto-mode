@@ -275,8 +275,24 @@ radius.
   timeout per attempt (handles startup races where model connections aren't
   ready yet). Session/project context lookups time out after 3s and continue
   without that context.
-- On all failures, the hook escalates to `ask` with a failure note → the user
-  decides.
+- **On all failures the action is blocked, not passed on.** A reviewer that
+  cannot answer has not approved anything, so the action does not run. The
+  reason reaches the agent, which can try a different path.
+
+### What the model rules do not cover
+
+The reviewer judges by rules, and the rules are prose — so they cover what
+someone thought to write down. A few things are checked without the model,
+because they must not depend on the model being reachable:
+
+- **The dangerous-pattern list** (`rm -rf /`, `sudo`, `mkfs`, `dd of=/dev/…`,
+  `shutdown`, `chmod 777`) is matched against a shell command the agent typed
+  **and against the commands a Code Mode program writes down**. A program that
+  writes `sudo rm -rf /` meets the same list a shell call does.
+- **A command assembled at run time** (`command: assemble(parts)`) cannot be
+  matched against any pattern, because its value is not known until it runs.
+  The reviewer judges the program instead — and a value that could become
+  anything is a reason to block on its own.
 
 ## TUI status indicator
 

@@ -41,6 +41,44 @@ const AUTO_BLOCKED_SHELL = [
   /\bchmod\s+777\b/,
 ];
 
+/**
+ * The commands a program runs, as the reviewer would see them.
+ *
+ * **A program writes its commands as strings.** The dangerous pattern list
+ * above is checked against a shell command the agent typed; a program that
+ * writes `sudo rm -rf /` writes the same command, and it must meet the same
+ * list.
+ */
+export function programCommands(code: string): string[] {
+  const found: string[] = [];
+  // A shell call whose command is a plain string.
+  for (const match of code.matchAll(/command\s*:\s*"([^"\\]*)"|command\s*:\s*'([^'\\]*)'/g)) {
+    const value = match[1] ?? match[2];
+    if (value) found.push(value);
+  }
+  // A shell call whose command is built from a plain string.
+  for (const match of code.matchAll(/command\s*:\s*`([^`\\$]*)`/g)) {
+    if (match[1]) found.push(match[1]);
+  }
+  return found;
+}
+
+/**
+ * The dangerous pattern a program's commands match, if any.
+ *
+ * **The same list a shell command meets.** A program is one action, and the
+ * commands inside it are part of that action - so a program carrying a
+ * command the shell tool would refuse is refused too.
+ */
+export function blockedProgramCommand(code: string): string | undefined {
+  for (const command of programCommands(code)) {
+    for (const pattern of AUTO_BLOCKED_SHELL) {
+      if (pattern.test(command)) return pattern.source;
+    }
+  }
+  return undefined;
+}
+
 function hasShellMetacharacters(command: string): boolean {
   if (/`|\$\(/.test(command)) return true;
   if (/>>?|2>&1|2>/.test(command)) return true;

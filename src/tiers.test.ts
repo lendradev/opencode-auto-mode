@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { classify, isInProject } from "./tiers.js";
+import { blockedProgramCommand, classify, isInProject, programCommands } from "./tiers.js";
 
 describe("classify", () => {
   it("auto-allows safe read-only shell commands", () => {
@@ -68,5 +68,41 @@ describe("isInProject", () => {
     assert.equal(isInProject("../etc/passwd", "/repo"), false);
     assert.equal(isInProject("/repo-other/a.ts", "/repo"), false);
     assert.equal(isInProject("/etc/passwd", "/repo"), false);
+  });
+});
+
+describe("program commands", () => {
+  it("finds the shell commands a program writes down", () => {
+    const code = `
+      await tools.shell({ command: "ls -la" });
+      await tools.shell({ command: 'cat README.md' });
+    `;
+    assert.deepEqual(programCommands(code), ["ls -la", "cat README.md"]);
+  });
+
+  it("a program carrying a blocked command is blocked", () => {
+    // A program is one action, so the commands inside it meet the same list
+    // a shell command meets.
+    for (const command of [
+      "rm -rf /",
+      "sudo apt install",
+      "mkfs.ext4 /dev/sda1",
+      "shutdown now",
+      "chmod 777 secret",
+    ]) {
+      const code = `await tools.shell({ command: ${JSON.stringify(command)} });`;
+      assert.ok(blockedProgramCommand(code), command);
+    }
+  });
+
+  it("a program with a safe command is not blocked", () => {
+    const code = `await tools.shell({ command: "ls -la" });`;
+    assert.equal(blockedProgramCommand(code), undefined);
+  });
+
+  it("a command built at run time is not claimed as blocked", () => {
+    // The value is decided later, so no pattern can be matched against it.
+    const code = `await tools.shell({ command: assemble(parts) });`;
+    assert.equal(blockedProgramCommand(code), undefined);
   });
 });

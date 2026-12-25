@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { createLogger } from "./logger.js";
-import { classify } from "./tiers.js";
+import { blockedProgramCommand, classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
@@ -407,6 +407,18 @@ async function reviewProgram(
   });
   log.logJSON("program review", { sessionID: call.sessionID, call: call.id, tools: toolSummary(code) });
 
+  // **A program carrying a command the shell tool would refuse is refused
+  // too.** The dangerous-pattern list is the one thing that does not depend on
+  // the reviewer being reachable, so it is checked before the model is asked.
+  const blocked = blockedProgramCommand(code);
+  if (blocked) {
+    const reason = `the program runs a command matching a blocked pattern: ${blocked}`;
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "deny", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "deny", false, { program: true });
+    log.logJSON("program blocked by pattern", { sessionID: call.sessionID, pattern: blocked });
+    throw new Error(withDenySuffix(reason));
+  }
+
   const req: PermissionRequest = {
     action: "execute",
     resources: toolSummary(code),
@@ -421,10 +433,11 @@ async function reviewProgram(
 
   const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
   if (!stage1) {
-    // **The reviewer could not answer, so the program does not run.** An
-    // unreviewed program is an unreviewed action.
-    const reason = "auto-mode reviewer failed — please decide yourself";
-    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "ask", reason, at: Date.now() });
+    // **A reviewer that cannot answer says no.** A program nobody judged is
+    // not a program that may run.
+    const reason = "auto-mode reviewer failed — the program was not reviewed, so it did not run";
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "deny", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "deny", false, { program: true });
     throw new Error(reason);
   }
 
@@ -442,9 +455,9 @@ async function reviewProgram(
 
   const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
   if (!result) {
-    const reason = "auto-mode reviewer failed — please decide yourself";
-    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "ask", reason, at: Date.now() });
-    deps.stats.record(call.sessionID, 3, "ask", false, { program: true });
+    const reason = "auto-mode reviewer failed — the program was not reviewed, so it did not run";
+    recordDecision({ requestID: reviewID, sessionID: call.sessionID, decision: "deny", reason, at: Date.now() });
+    deps.stats.record(call.sessionID, 3, "deny", false, { program: true });
     throw new Error(reason);
   }
 
@@ -569,7 +582,7 @@ async function reviewWithLLM(
   };
 
   const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
-  if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+  if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — the action was not reviewed, so it did not run", log);
 
   const triage = parseStage1(stage1.text);
   log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
@@ -582,7 +595,7 @@ async function reviewWithLLM(
   }
 
   const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
-  if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
+  if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — the action was not reviewed, so it did not run", log);
 
   log.logJSON("reviewer response", result);
 
@@ -653,17 +666,24 @@ function noteApproval(sessionID: string): void {
   }
 }
 
+/**
+ * What happens when the reviewer cannot answer.
+ *
+ * **A reviewer that cannot answer says no.** An action nobody has judged is
+ * not an action that may run, and a timeout is not a yes - so the failure
+ * closes the action rather than passing it on.
+ */
 function escalate(
   event: Evaluation,
   reviewID: string,
   failReason: string,
   log: ReturnType<typeof createLogger>,
 ): void {
-  log.log(`escalating to user: ${failReason}`);
-  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: failReason, at: Date.now() });
+  log.log(`blocking: ${failReason}`);
+  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "deny", reason: failReason, at: Date.now() });
   noteApproval(event.sessionID);
-  event.effect = "ask";
-  event.message = failReason;
+  event.effect = "deny";
+  event.message = withDenySuffix(failReason);
 }
 
 async function attemptReview(
@@ -687,7 +707,7 @@ async function attemptReview(
     }
   }
 
-  log.log("all review attempts failed — falling back to user");
+  log.log("all review attempts failed — the action is blocked");
   return undefined;
 }
 
