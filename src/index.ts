@@ -5,7 +5,7 @@ import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript, requestContext } from "./transcript.js";
-import { cacheKey, createCache, normalize, normalizeUrl, type SemanticCache } from "./cache.js";
+import { cacheKey, createCache, normalizeUrl, subjectOf, type SemanticCache } from "./cache.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
@@ -207,10 +207,13 @@ async function evaluate(
   const cacheable =
     (event.action === "shell" || event.action === "webfetch") &&
     typeof event.resources[0] === "string";
-  const command = cacheable ? (event.resources[0] as string) : undefined;
   const kind: "shell" | "webfetch" = event.action === "webfetch" ? "webfetch" : "shell";
   // **A URL is remembered by the page it names, not by its exact spelling.**
-  const subject = kind === "webfetch" ? normalizeUrl(command as string) : normalize(command as string);
+  const subject = cacheable
+    ? kind === "webfetch"
+      ? normalizeUrl(event.resources[0] as string)
+      : subjectOf(event.resources[0])
+    : "";
 
   let messages: unknown[] | undefined;
   if (cacheable) {
@@ -233,6 +236,7 @@ async function evaluate(
     : "";
 
   if (cacheable) {
+    const command = event.resources[0] as string;
     // **The exact command in the exact request.** This is the repeat that
     // costs the most tokens, and it never goes through the similarity bar.
     const exact = deps.cache.get(key);
@@ -241,7 +245,7 @@ async function evaluate(
       event.message = `auto-approved (cached): ${exact.reason}`;
       // **A command the agent runs again is a command this task keeps
       // needing**, so its entry lives longer.
-      deps.cache.hit(command as string, event.sessionID, exact);
+      deps.cache.hit(command, event.sessionID, exact);
       log.logJSON("cache hit", { sessionID: event.sessionID, kind: "exact", action: kind });
       record("allow", true);
       return;
@@ -249,11 +253,11 @@ async function evaluate(
     // **A command written almost the same way.** The match is mechanical, and
     // only an allowance is ever carried over - a denial that the user has
     // since cleared in words must be judged again.
-    const similar = deps.cache.findSimilar(kind, command as string, request, event.sessionID);
+    const similar = deps.cache.findSimilar(kind, command, request, event.sessionID);
     if (similar) {
       event.effect = "allow";
       event.message = `auto-approved (cached): ${similar.reason}`;
-      deps.cache.hit(command as string, event.sessionID, similar);
+      deps.cache.hit(command, event.sessionID, similar);
       log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
       record("allow", true);
       return;

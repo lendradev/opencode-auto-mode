@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
-import { normalizeUrl } from "./cache.js";
+import { normalizeUrl, subjectOf } from "./cache.js";
 
 describe("program", () => {
   it("the source of a program is found in the call's input", () => {
@@ -65,6 +65,15 @@ describe("program", () => {
 });
 
 describe("url normalization", () => {
+  it("a request with no command has no subject", () => {
+    // A request for an action that is not a command carries no text, and
+    // asking for its text is a crash, not a cache miss.
+    assert.equal(subjectOf(undefined), "");
+    assert.equal(subjectOf(null), "");
+    assert.equal(subjectOf(42), "");
+    assert.equal(subjectOf("  Bun Test  "), "bun test");
+  });
+
   it("a URL is remembered by the page it names", () => {
     assert.equal(normalizeUrl("https://Example.com/pricing/"), "example.com/pricing");
     assert.equal(normalizeUrl("https://example.com/pricing"), "example.com/pricing");

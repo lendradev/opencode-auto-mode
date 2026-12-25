@@ -118,6 +118,17 @@ export function normalize(text: string): string {
 }
 
 /**
+ * The subject a command is remembered under.
+ *
+ * **Only a string is a subject.** A request that carries no command at all -
+ * an action that is not a shell command or a URL - has nothing to remember,
+ * and asking for its text is a crash, not a cache miss.
+ */
+export function subjectOf(text: unknown): string {
+  return typeof text === "string" ? normalize(text) : "";
+}
+
+/**
  * The character pairs of a string.
  */
 function bigrams(text: string): Set<string> {
