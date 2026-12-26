@@ -360,13 +360,16 @@ function currentEffect(event: Evaluation): "allow" | "deny" | "ask" {
  * **Only the acts that reach something are remembered.** A command, a URL, a
  * file and a directory each name what they touch; an action that touches
  * nothing - a delegation, a note - has no subject and is judged every time.
+ *
+ * **A write is an edit.** The host asks for permission under the `edit`
+ * action whether a file is created or changed, so there is no separate kind
+ * for a write - one kind for a file, and the file is what it reaches.
  */
 function cacheKindOf(action: string): CacheKind | undefined {
   if (action === "shell") return "shell";
   if (action === "webfetch") return "webfetch";
   if (action === "external_directory") return "external_directory";
   if (action === "edit") return "edit";
-  if (action === "write") return "write";
   return undefined;
 }
 

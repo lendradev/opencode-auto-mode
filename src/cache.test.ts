@@ -301,7 +301,7 @@ describe("the refusal registry", () => {
     cache.markDenied("edit", "/docs/plan.md", "s1");
     assert.equal(cache.isDenied("edit", "/docs/other.md", "s1"), false);
     assert.equal(cache.isDenied("edit", "/docs/plan.md", "s2"), false);
-    assert.equal(cache.isDenied("write", "/docs/plan.md", "s1"), false);
+    assert.equal(cache.isDenied("external_directory", "/docs/plan.md", "s1"), false);
   });
 
   it("a refused act is never offered as a candidate", () => {

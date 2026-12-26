@@ -18,10 +18,10 @@
 import { createHash } from "node:crypto";
 
 /** What an act is remembered under. */
-export type CacheKind = "shell" | "webfetch" | "external_directory" | "edit" | "write";
+export type CacheKind = "shell" | "webfetch" | "external_directory" | "edit";
 
 /** The kinds whose subject is a path on disk. */
-export const FILE_KINDS = ["external_directory", "edit", "write"] as const;
+export const FILE_KINDS = ["external_directory", "edit"] as const;
 
 export type FileKind = (typeof FILE_KINDS)[number];
 
