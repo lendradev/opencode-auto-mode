@@ -13,6 +13,7 @@ describe("stats", () => {
       escalated: 0,
       skipped: 0,
       cached: 0,
+      semantic: 0,
       programs: 0,
       inherited: 0,
     });

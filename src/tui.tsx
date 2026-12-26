@@ -342,6 +342,7 @@ export default Plugin.define({
             <text fg="yellow">{`  ⚠ ${value.escalated} escalated`}</text>
             <text fg="cyan">{`  T1 ${value.tier1} · T2 ${value.tier2} · T3 ${value.tier3}`}</text>
             {value.cached > 0 && <text fg="cyan">{`  ⚡ ${value.cached} cached`}</text>}
+            {value.semantic > 0 && <text fg="cyan">{`  ⌁ ${value.semantic} semantic`}</text>}
           </box>
         );
       },

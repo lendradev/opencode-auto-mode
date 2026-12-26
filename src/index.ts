@@ -5,7 +5,8 @@ import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript, requestContext } from "./transcript.js";
-import { cacheKey, createCache, normalizeUrl, subjectOf, type SemanticCache } from "./cache.js";
+import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
+import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
@@ -41,14 +42,15 @@ export default Plugin.define({
       model?: ReviewerModel;
       review?: "all" | "prompts";
       cache?: { similarityThreshold?: number; baseTtlMs?: number; limit?: number };
+      semanticCache?: boolean;
     } & PolicyOptions & { allowInProjectEdits?: boolean };
     const reviewerModel = options.model;
     const reviewScope = options.review === "prompts" ? "prompts" : "all";
     const policy = defaultPolicy(options);
     const allowInProjectEdits = options.allowInProjectEdits !== false;
     const stats = new Stats();
-    // The reviewer's memory of the shell commands it already cleared. In
-    // memory only, so it dies with the server.
+    // The reviewer's memory of the acts it already cleared. In memory only,
+    // so it dies with the server.
     const cache = createCache(
       options.cache?.limit,
       options.cache?.similarityThreshold,
@@ -60,7 +62,12 @@ export default Plugin.define({
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, stats, cache, programs }, log);
+        await evaluate(
+          ctx,
+          event,
+          { reviewerModel, reviewScope, policy, allowInProjectEdits, stats, cache, programs, semantic: options.semanticCache === true },
+          log,
+        );
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -122,6 +129,8 @@ interface EvaluateDeps {
   stats: Stats;
   cache: SemanticCache;
   programs: ProgramVerdicts;
+  /** The second cache tier: a model that matches acts to acts. */
+  semantic: boolean;
 }
 
 async function evaluate(
@@ -156,7 +165,7 @@ async function evaluate(
   const record = (
     effect: "allow" | "deny" | "ask" | "skip",
     cached = false,
-    extra?: { program?: boolean; inherited?: boolean },
+    extra?: { program?: boolean; inherited?: boolean; semantic?: boolean },
   ) => {
     const counters = deps.stats.record(event.sessionID, tier, effect, cached, extra);
     log.logJSON("stats", { sessionID: event.sessionID, tier, effect, ...counters });
@@ -201,19 +210,13 @@ async function evaluate(
     }
   }
 
-  // **A shell command and a URL are cached.** A read or a write is judged by
-  // its target, not by the shape of the command, so two similar-looking reads
-  // are two different acts.
-  const cacheable =
-    (event.action === "shell" || event.action === "webfetch") &&
-    typeof event.resources[0] === "string";
-  const kind: "shell" | "webfetch" = event.action === "webfetch" ? "webfetch" : "shell";
-  // **A URL is remembered by the page it names, not by its exact spelling.**
-  const subject = cacheable
-    ? kind === "webfetch"
-      ? normalizeUrl(event.resources[0] as string)
-      : subjectOf(event.resources[0])
-    : "";
+  // **What an act reaches is what it is remembered under.** A command is
+  // remembered by the command, a URL by the page, a file by the path, and a
+  // directory by the directory it opens - so two acts share a verdict only
+  // when they reach the same subject.
+  const kind = cacheKindOf(event.action);
+  const cacheable = kind !== undefined && typeof event.resources[0] === "string";
+  const subject = cacheable ? subjectFor(kind, event.resources[0] as string) : "";
 
   let messages: unknown[] | undefined;
   if (cacheable) {
@@ -237,39 +240,77 @@ async function evaluate(
 
   if (cacheable) {
     const command = event.resources[0] as string;
-    // **The exact command in the exact request.** This is the repeat that
-    // costs the most tokens, and it never goes through the similarity bar.
-    const exact = deps.cache.get(key);
-    if (exact) {
-      event.effect = "allow";
-      event.message = `auto-approved (cached): ${exact.reason}`;
-      // **A command the agent runs again is a command this task keeps
-      // needing**, so its entry lives longer.
-      deps.cache.hit(command, event.sessionID, exact);
-      log.logJSON("cache hit", { sessionID: event.sessionID, kind: "exact", action: kind });
-      record("allow", true);
-      return;
+    // **A refused act is never answered from the cache.** The reviewer
+    // refused this act once, so it goes back to the reviewer - which judges
+    // it again, and judges the user's words that may have cleared it.
+    if (deps.cache.isDenied(kind, subject, event.sessionID)) {
+      log.logJSON("cache skip", { sessionID: event.sessionID, action: kind, reason: "previously denied" });
+    } else {
+      // **The exact act in the exact request.** This is the repeat that
+      // costs the most tokens, and it never goes through the similarity bar.
+      const exact = deps.cache.get(key);
+      if (exact) {
+        event.effect = "allow";
+        event.message = `auto-approved (cached): ${exact.reason}`;
+        // **A command the agent runs again is a command this task keeps
+        // needing**, so its entry lives longer.
+        deps.cache.hit(command, event.sessionID, exact);
+        log.logJSON("cache hit", { sessionID: event.sessionID, kind: "exact", action: kind });
+        record("allow", true);
+        return;
+      }
+      // **A command written almost the same way.** The match is mechanical,
+      // and only an allowance is ever carried over - a denial that the user
+      // has since cleared in words must be judged again.
+      const similar = deps.cache.findSimilar(kind, command, request, event.sessionID);
+      if (similar) {
+        event.effect = "allow";
+        event.message = `auto-approved (cached): ${similar.reason}`;
+        deps.cache.hit(command, event.sessionID, similar);
+        log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
+        record("allow", true);
+        return;
+      }
     }
-    // **A command written almost the same way.** The match is mechanical, and
-    // only an allowance is ever carried over - a denial that the user has
-    // since cleared in words must be judged again.
-    const similar = deps.cache.findSimilar(kind, command, request, event.sessionID);
-    if (similar) {
-      event.effect = "allow";
-      event.message = `auto-approved (cached): ${similar.reason}`;
-      deps.cache.hit(command, event.sessionID, similar);
-      log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
-      record("allow", true);
-      return;
+  }
+
+  // **The second tier: a model that says whether two acts are the same.** The
+  // mechanical tier has already decided which acts may be compared - the
+  // same verb, the same host, the same directory - so the model only picks
+  // the one candidate that is the same act. It cannot allow or deny: a wrong
+  // answer costs one review the reviewer answers on its own terms.
+  //
+  // **A command is never asked.** A command's blast radius is what its
+  // arguments name, and two commands with the same verb can reach two
+  // different trees - so the model is not asked to compare them, and a
+  // command goes to the reviewer as it always did.
+  if (cacheable && deps.semantic && kind !== "shell") {
+    const candidates = deps.cache.candidates(kind, subject, event.sessionID, request, MAX_CANDIDATES);
+    if (candidates.length > 0) {
+      const matched = await semanticMatch(ctx, deps, event, kind, subject, request, candidates, log);
+      if (matched) {
+        event.effect = "allow";
+        event.message = `auto-approved (semantic cache): ${matched.reason}`;
+        deps.cache.hit(event.resources[0] as string, event.sessionID, matched);
+        log.logJSON("cache hit", { sessionID: event.sessionID, kind: "semantic", action: kind });
+        record("allow", true, { semantic: true });
+        return;
+      }
     }
   }
 
   await reviewWithLLM(ctx, event, deps, projectDir, log, messages);
 
+  // **The verdict, read once.** The reviewer has just decided, and the two
+  // things below - what is remembered and what is refused - follow from that
+  // one decision. It is read through a function because the effect was
+  // narrowed on the way in, and the reviewer has since set it.
+  const verdict = currentEffect(event);
+
   // **Only an allowance is remembered.** The reviewer's own prompt says the
   // user's words clear a soft block, and those words arrive after the verdict
   // - so a denial kept in the cache would outlive the consent that clears it.
-  if (cacheable && event.effect === "allow") {
+  if (cacheable && verdict === "allow") {
     deps.cache.set(key, {
       kind,
       command: subject,
@@ -278,10 +319,104 @@ async function evaluate(
       reason: event.message ?? "auto-approved",
       expiresAt: 0,
     });
+    // **An allowance clears the refusal.** The user's words can clear a
+    // refusal, and the reviewer has just applied that - so the act is no
+    // longer one the reviewer refused, and it may be served from the cache.
+    deps.cache.clearDenied(kind, subject, event.sessionID);
     log.logJSON("cache set", { sessionID: event.sessionID, action: kind, command: subject });
   }
 
+  // **A refusal is remembered as a fact, not as an answer.** It is never
+  // served - the act goes back to the reviewer - but it stops the act from
+  // being served by an allowance made for something else.
+  if (cacheable && verdict === "deny") {
+    deps.cache.markDenied(kind, subject, event.sessionID);
+    log.logJSON("cache denied", { sessionID: event.sessionID, action: kind, command: subject });
+  }
+
   record(event.effect);
+}
+
+/**
+ * The effect the request carries right now.
+ *
+ * **Read through a function.** The effect was narrowed on the way into this
+ * function, and the reviewer has set it again since - so the value is read
+ * where nothing has narrowed it.
+ */
+function currentEffect(event: Evaluation): "allow" | "deny" | "ask" {
+  return event.effect;
+}
+
+/**
+ * The action an act is remembered under, if it is one.
+ *
+ * **Only the acts that reach something are remembered.** A command, a URL, a
+ * file and a directory each name what they touch; an action that touches
+ * nothing - a delegation, a note - has no subject and is judged every time.
+ */
+function cacheKindOf(action: string): CacheKind | undefined {
+  if (action === "shell") return "shell";
+  if (action === "webfetch") return "webfetch";
+  if (action === "external_directory") return "external_directory";
+  if (action === "edit") return "edit";
+  if (action === "write") return "write";
+  return undefined;
+}
+
+/**
+ * The subject an act is remembered under.
+ *
+ * **A URL is remembered by the page it names, not by its exact spelling.** A
+ * path is remembered by the place it points at.
+ */
+function subjectFor(kind: CacheKind, resource: string): string {
+  return comparableSubject(kind, resource);
+}
+
+/**
+ * Asks the model which candidate is the same act.
+ *
+ * **A miss is the normal answer, and a failure is a miss.** The model gets
+ * one attempt and a short time, because the tier that decides is waiting
+ * behind it - so when the model does not answer, the act goes to the
+ * reviewer as if no cache existed.
+ */
+async function semanticMatch(
+  ctx: PluginContext,
+  deps: EvaluateDeps,
+  event: Evaluation,
+  kind: CacheKind,
+  subject: string,
+  request: string,
+  candidates: CacheEntry[],
+  log: ReturnType<typeof createLogger>,
+): Promise<CacheEntry | undefined> {
+  const prompt = buildMatchPrompt({ action: event.action, subject, request }, candidates);
+  let text: string | undefined;
+  try {
+    const answer = await withTimeout(
+      ctx.generate.text({ prompt, model: deps.reviewerModel ?? null }),
+      MATCH_TIMEOUT_MS,
+    );
+    text = answer.text;
+  } catch (err) {
+    log.logJSON("semantic cache miss", {
+      sessionID: event.sessionID,
+      action: kind,
+      reason: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+  if (typeof text !== "string") return undefined;
+  const parsed = parseMatch(text, candidates);
+  if (parsed.index === undefined) {
+    log.logJSON("semantic cache miss", { sessionID: event.sessionID, action: kind, verdict: parsed.verdict });
+    return undefined;
+  }
+  const matched = candidates[parsed.index];
+  log.logJSON("semantic cache match", { sessionID: event.sessionID, action: kind, index: parsed.index });
+  return matched;
 }
 
 interface Evaluation {

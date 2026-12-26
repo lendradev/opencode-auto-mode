@@ -23,6 +23,11 @@
         // project directory. Set false to send every edit to the reviewer.
         "allowInProjectEdits": true,
 
+        // The second cache tier: a model that asks whether an act is the
+        // same act as one already approved. Off by default - the mechanical
+        // tier is free, and this one costs a model call.
+        "semanticCache": false,
+
         // How much of each rule goes into the prompt.
         // "full" (default) - the whole rule.
         // "compact" - the name and the condition only.

@@ -19,6 +19,8 @@ export interface Counters {
   skipped: number;
   /** Answered from the cache instead of from the model. */
   cached: number;
+  /** Answered from the cache by the model's own match. */
+  semantic: number;
   /** Code Mode programs reviewed as one action. */
   programs: number;
   /** Calls inside a reviewed program, allowed on the program's verdict. */
@@ -35,6 +37,7 @@ export function emptyCounters(): Counters {
     escalated: 0,
     skipped: 0,
     cached: 0,
+    semantic: 0,
     programs: 0,
     inherited: 0,
   };
@@ -120,7 +123,7 @@ export class Stats {
     tier: 1 | 2 | 3,
     effect: "allow" | "deny" | "ask" | "skip",
     cached = false,
-    extra?: { program?: boolean; inherited?: boolean },
+    extra?: { program?: boolean; inherited?: boolean; semantic?: boolean },
   ) {
     const counters = this.counters(sessionID);
     if (tier === 1) counters.tier1++;
@@ -131,6 +134,7 @@ export class Stats {
     else if (effect === "ask") counters.escalated++;
     else counters.skipped++;
     if (cached) counters.cached++;
+    if (extra?.semantic) counters.semantic++;
     if (extra?.program) counters.programs++;
     if (extra?.inherited) counters.inherited++;
     this.dirty.add(sessionID);

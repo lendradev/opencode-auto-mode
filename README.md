@@ -121,6 +121,9 @@ no separate registration needed.
     first time it is cleared.
   - **`limit`** (default `200`) — how many commands the cache holds. The
     least recently used one is dropped when it is full.
+- **`semanticCache`** (default `false`) — the second cache tier. When it is
+  on, a miss on the mechanical tier asks the model which of the previously
+  approved acts is the same act. See [Two cache tiers](#two-cache-tiers).
 
 The rules ship in `src/automode/defaults.ts` and name no specific coding
 agent product — the reviewer reads them as written, so a rule you add is
@@ -209,6 +212,46 @@ Tool outputs are also screened for prompt-injection patterns (`ignore
 previous instructions`, `curl … | bash`, credential exfiltration); matches
 get a warning prepended so the agent treats them as untrusted data.
 
+### Two cache tiers
+
+The cache has two tiers, and the reviewer stands behind both.
+
+**The mechanical tier** is exact. An act is remembered by what it reaches —
+the command it runs, the page it fetches, the path it changes, the directory
+it opens — under the request it was made for, in the session it was made in.
+The same act under the same request is answered without a model call. A
+command is also answered by a near match: the characters have to be alike
+**and** the verbs have to be the same, so `cat .env.local` never answers for
+`mv .env.local .env.cache`. A file is only ever answered for itself, because
+`plan.md` and `plan2.md` are alike in their characters and different files on
+disk.
+
+**The semantic tier** (opt-in, `"semanticCache": true`) is a model call that
+answers one question: is this act the same act as one of the ones already
+approved?
+
+- **The mechanical gate decides what may be compared.** A candidate must be
+  of the same kind, in the same session, judged under the same request, and
+  reaching the same place — the same site for a URL, the same tree for a
+  file. Only what passes the gate is put in front of the model, and the model
+  never widens that list.
+- **The model never decides anything.** It cannot allow and cannot deny: it
+  picks a candidate, and the verdict the reviewer already gave that candidate
+  is what the act runs on. A wrong answer costs one review the reviewer
+  answers on its own terms.
+- **A command is never asked.** A command's blast radius is what its
+  arguments name, and two commands with the same verb can reach two different
+  trees — so a command goes to the reviewer exactly as it always did.
+- **The call is bounded.** The prompt is capped at 8000 characters, the
+  candidate list at 8, and the call at 4 seconds. A timeout, a failure, or
+  an answer that names no candidate is a miss, and the act goes to the
+  reviewer as if no cache existed.
+
+**A refusal is remembered as a fact, not as an answer.** It is never served,
+but it stops the act from being served by an allowance made for something
+else. When the reviewer allows the act again — because the user's own words
+cleared the refusal — the refusal is forgotten.
+
 ### Shell command cache
 
 A shell command the reviewer already cleared is not reviewed again while the
@@ -223,6 +266,11 @@ clears it. A denial is always judged again.
 **Only shell commands and URLs are cached.** A read or a write is judged by
 its target, not by the shape of the command, so two similar-looking reads are
 two different acts.
+
+**A file answers only for itself.** A file's name is its identity on disk, so
+`plan.md` and `plan2.md` never share a verdict even when they sit in one
+directory. A directory act is matched by the tree it opens, so an approval to
+open `docs/*` covers the files inside it and nothing else.
 
 **A URL is remembered by the page it names.** The host, the path and the
 query's values decide which page it is; a trailing slash and the order of the
@@ -345,6 +393,7 @@ For local development, point the package field at the local checkout:
 | `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.before` (Code Mode program review) + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
+| `src/semantic.ts` | The second cache tier: the prompt that asks the model which approved act an act is, and the answer's reader |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
 | `src/prompt.ts` | The reviewer's framing: threat model, untrusted-content rules, the user-intent consent rule, and the output contract |
 | `src/automode/defaults.ts` | The rule corpus: environment, allow exceptions, soft blocks, hard blocks |
@@ -354,7 +403,7 @@ For local development, point the package field at the local checkout:
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |
 | `src/stats.ts` | Per-session counters: tier 1/2/3 hits and the final effect (allow / deny / escalate / skipped / cached) — written per session so the TUI half can read them |
-| `src/cache.ts` | The command cache: an LRU of cleared shell commands and URLs, matched by command, request, session and model, with a lifetime that grows with how often the command is run |
+| `src/cache.ts` | The command cache: an LRU of cleared acts, matched by subject, request, session and model, with a lifetime that grows with how often the act is run, and the registry of the acts the reviewer refused |
 | `src/program.ts` | Code Mode programs: the source the reviewer reads, the tools a program calls, and the verdicts kept under each program |
 | `src/logger.ts` | File logger under the OS temp dir (`events.log`) — must stay outside the project to avoid triggering an infinite config reload loop |
 

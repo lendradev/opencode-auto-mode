@@ -3,11 +3,16 @@ import assert from "node:assert/strict";
 import {
   cacheKey,
   commandVerbs,
+  comparableSubject,
   createCache,
+  fileSubject,
   normalize,
+  place,
   resolveThreshold,
+  samePlace,
   similarity,
   ttlForPopularity,
+  urlDirectory,
 } from "./cache.js";
 
 describe("cache", () => {
@@ -155,5 +160,174 @@ describe("cache", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(cache.get("k1"), undefined);
+  });
+});
+
+describe("subjects", () => {
+  it("a path is remembered with one kind of separator", () => {
+    assert.equal(fileSubject("/a/b/c.md"), "/a/b/c.md");
+    assert.equal(fileSubject("/a/b/c.md".replace(/\//g, "\\")), "/a/b/c.md");
+    assert.equal(fileSubject("/a/b/"), "/a/b");
+  });
+
+  it("a directory glob and the directory are one place", () => {
+    assert.equal(place("/a/b/*"), "/a/b");
+    assert.equal(place("/a/b"), "/a");
+  });
+
+  it("a path keeps the case the filesystem sees", () => {
+    // Two files that differ only in case are two files on a case-sensitive
+    // filesystem, so they must never share a verdict.
+    assert.notEqual(fileSubject("/Docs/a.md"), fileSubject("/docs/a.md"));
+    assert.equal(samePlace(fileSubject("/Docs/a.md"), fileSubject("/docs/a.md")), false);
+  });
+
+  it("a URL is placed by its own directory", () => {
+    assert.equal(urlDirectory("example.com/docs/page"), "example.com/docs");
+    assert.equal(urlDirectory("https://example.com/docs/page"), "example.com/docs");
+  });
+
+  it("a subject is compared in the form it is remembered in", () => {
+    assert.equal(comparableSubject("webfetch", "https://example.com/a/"), "example.com/a");
+    assert.equal(comparableSubject("edit", "/a//b/c.md"), "/a/b/c.md");
+    assert.equal(comparableSubject("shell", "  LS  -la "), "ls -la");
+  });
+
+  it("a file answers only for itself", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "edit",
+      command: "/docs/plan.md",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    // The same file.
+    assert.ok(cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1"));
+    // A different file in the same directory - alike in characters, different
+    // on disk.
+    assert.equal(cache.findSimilar("edit", "/docs/plan2.md", "write the plan", "s1"), undefined);
+  });
+});
+
+describe("the mechanical gate", () => {
+  const entry = (overrides: Partial<Parameters<ReturnType<typeof createCache>["set"]>[1]> = {}) => ({
+    kind: "external_directory" as const,
+    command: "/docs/*",
+    context: "write the plan",
+    sessionID: "s1",
+    reason: "r",
+    expiresAt: 0,
+    ...overrides,
+  });
+
+  it("offers a file only when it reaches the same place", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ command: "/docs/*" }));
+    // A file inside the directory the entry opened.
+    assert.equal(cache.candidates("external_directory", "/docs/plan.md", "s1", "write the plan").length, 1);
+    // A different tree entirely.
+    assert.equal(cache.candidates("external_directory", "/other/plan.md", "s1", "write the plan").length, 0);
+  });
+
+  it("offers a command only when the verbs match", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ kind: "shell", command: "bun test" }));
+    assert.equal(cache.candidates("shell", "bun test --watch", "s1", "write the plan").length, 1);
+    assert.equal(cache.candidates("shell", "rm -rf /tmp/x", "s1", "write the plan").length, 0);
+  });
+
+  it("offers a URL only when it is on the same site", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ kind: "webfetch", command: "example.com/docs/a" }));
+    assert.equal(cache.candidates("webfetch", "example.com/docs/b", "s1", "write the plan").length, 1);
+    assert.equal(cache.candidates("webfetch", "other.com/docs/b", "s1", "write the plan").length, 0);
+  });
+
+  it("never offers an act from another session", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ sessionID: "s1" }));
+    assert.equal(cache.candidates("external_directory", "/docs/a/*", "s2", "write the plan").length, 0);
+  });
+
+  it("never offers an act of another kind", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ kind: "shell", command: "bun test" }));
+    assert.equal(cache.candidates("external_directory", "/docs/a/*", "s1", "write the plan").length, 0);
+  });
+
+  it("never offers a verdict made under another request", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ command: "/docs/*", context: "write the plan" }));
+    // The same tree, a different task - the verdict is not about this one.
+    assert.equal(cache.candidates("external_directory", "/docs/plan.md", "s1", "ship the release").length, 0);
+  });
+
+  it("a path that walks out of its tree never shares a verdict", () => {
+    const cache = createCache();
+    cache.set("k1", entry({ command: "/docs/*" }));
+    // `docs/../..` is somewhere else entirely.
+    assert.equal(cache.candidates("external_directory", "/docs/../../*", "s1", "write the plan").length, 0);
+  });
+
+  it("keeps the candidate list short", () => {
+    const cache = createCache();
+    for (let index = 0; index < 20; index++) {
+      cache.set(`k${index}`, entry({ command: `/docs/${index}.md` }));
+    }
+    assert.equal(cache.candidates("external_directory", "/docs/x.md", "s1", "write the plan", 3).length, 3);
+  });
+});
+
+describe("the refusal registry", () => {
+  it("remembers that the reviewer refused an act", () => {
+    const cache = createCache();
+    assert.equal(cache.isDenied("edit", "/docs/plan.md", "s1"), false);
+    cache.markDenied("edit", "/docs/plan.md", "s1");
+    assert.equal(cache.isDenied("edit", "/docs/plan.md", "s1"), true);
+  });
+
+  it("a refusal is about that act, not about another one", () => {
+    const cache = createCache();
+    cache.markDenied("edit", "/docs/plan.md", "s1");
+    assert.equal(cache.isDenied("edit", "/docs/other.md", "s1"), false);
+    assert.equal(cache.isDenied("edit", "/docs/plan.md", "s2"), false);
+    assert.equal(cache.isDenied("write", "/docs/plan.md", "s1"), false);
+  });
+
+  it("a refused act is never offered as a candidate", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "external_directory",
+      command: "/docs/*",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    cache.markDenied("external_directory", "/docs/*", "s1");
+    assert.equal(cache.candidates("external_directory", "/docs/plan.md", "s1", "write the plan").length, 0);
+  });
+
+  it("a refused act is never answered from the cache", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "edit",
+      command: "/docs/plan.md",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    cache.markDenied("edit", "/docs/plan.md", "s1");
+    assert.equal(cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1"), undefined);
+  });
+
+  it("an allowance clears the refusal", () => {
+    const cache = createCache();
+    cache.markDenied("edit", "/docs/plan.md", "s1");
+    cache.clearDenied("edit", "/docs/plan.md", "s1");
+    assert.equal(cache.isDenied("edit", "/docs/plan.md", "s1"), false);
   });
 });
