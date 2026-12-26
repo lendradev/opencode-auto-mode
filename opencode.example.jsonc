@@ -28,6 +28,11 @@
         // tier is free, and this one costs a model call.
         "semanticCache": false,
 
+        // The model the cache tier asks. Leave it out and the tier asks
+        // the reviewer's model; give it one and the tier asks that model
+        // instead, which is where a cheap fast model belongs.
+        // "cachingModel": { "id": "claude-haiku-4-5", "providerID": "devcode" },
+
         // How much of each rule goes into the prompt.
         // "full" (default) - the whole rule.
         // "compact" - the name and the condition only.

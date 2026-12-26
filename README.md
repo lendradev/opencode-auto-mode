@@ -216,6 +216,21 @@ get a warning prepended so the agent treats them as untrusted data.
 
 The cache has two tiers, and the reviewer stands behind both.
 
+An act falls into one of three bands, and the band follows from how alike it
+is to an act that was already approved:
+
+- **The mechanical band** — the act is the same act, so it is answered
+  without a model. The act is remembered by what it reaches: the command it
+  runs, the page it fetches, the path it changes, the directory it opens.
+  For a file, the change it writes is part of that, so two writes of the
+  same thing are one act and two different writes are two.
+- **The assisted band** — the act is close to one that was approved but not
+  the same one, so a model is asked which candidate it is. The model only
+  picks a candidate; the verdict the reviewer already gave that candidate is
+  what the act runs on.
+- **The reviewer** — the act is not alike enough to anyone, so the reviewer
+  judges it as it always did.
+
 **The mechanical tier** is exact. An act is remembered by what it reaches —
 the command it runs, the page it fetches, the path it changes, the directory
 it opens — under the context it was made in, in the session it was made in.
@@ -230,7 +245,10 @@ characters and different files on disk.
 **An edit is remembered by what it changes, not only by the file.** The
 reviewer judges the change the agent makes, so a verdict about adding a
 comment is never the verdict about rewriting the file — and an edit whose
-change the host did not carry is not remembered at all.
+change the host did not carry is not remembered at all. Two changes to one
+file are compared by how alike they are, and that number decides the band:
+the same change is the mechanical band, a close change is the assisted band,
+and a different change is the reviewer's.
 
 **An act that reaches more than one thing is never matched by any of it.**
 The host sends one act with many resources — a patch across three files, a
@@ -266,6 +284,10 @@ approved?
   the path the agent chose, so it is the agent's own text — and text that
   reads as the answer format (`MATCH`, `NONE`) or as a heading of the prompt
   is text the model would read as such. Such an act goes to the reviewer.
+- **Neither does the request.** The request is the user's newest message and
+  the agent's last prose — and the prose can carry text the agent read
+  earlier, which is text somebody else wrote. A request that names the
+  answer format never reaches the model either.
 - **A command is never asked.** A command's blast radius is what its
   arguments name, and two commands with the same verb can reach two different
   trees — so a command goes to the reviewer exactly as it always did.
@@ -280,6 +302,10 @@ approved?
   candidate list at 8, and the call at 4 seconds. A timeout, a failure, or
   an answer that names no candidate is a miss, and the act goes to the
   reviewer as if no cache existed.
+- **The tier asks the model you gave it.** Set `"cachingModel"` and the tier
+  asks that model; leave it out and it asks the reviewer's model. The tier
+  only picks a candidate, so it does not need the reviewer's judgement — and
+  a cheap fast model is the point of a cache.
 
 **A refusal is remembered as a fact, not as an answer.** It is never served,
 but it stops the act from being served by an allowance made for something

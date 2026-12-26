@@ -5,7 +5,7 @@ import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript, requestContext, shellVerdictContext, verdictContext } from "./transcript.js";
-import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
+import { ASSISTED_THRESHOLD, cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
 import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, safeForModel, shownCandidates } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
@@ -40,11 +40,18 @@ export default Plugin.define({
 
     const options = ctx.options as {
       model?: ReviewerModel;
+      /** The model the cache tier asks, when it is not the reviewer's model. */
+      cachingModel?: ReviewerModel;
       review?: "all" | "prompts";
       cache?: { similarityThreshold?: number; baseTtlMs?: number; limit?: number };
       semanticCache?: boolean;
     } & PolicyOptions & { allowInProjectEdits?: boolean };
     const reviewerModel = options.model;
+    // **The cache tier asks a model of its own, or the reviewer's.** The tier
+    // only picks a candidate, so it does not need the reviewer's judgement -
+    // and a model that is cheap and fast is the point of a cache. With no
+    // model of its own, it asks the reviewer, which is what it always did.
+    const cachingModel = options.cachingModel ?? options.model;
     const reviewScope = options.review === "prompts" ? "prompts" : "all";
     const policy = defaultPolicy(options);
     const allowInProjectEdits = options.allowInProjectEdits !== false;
@@ -65,7 +72,17 @@ export default Plugin.define({
         await evaluate(
           ctx,
           event,
-          { reviewerModel, reviewScope, policy, allowInProjectEdits, stats, cache, programs, semantic: options.semanticCache === true },
+          {
+            reviewerModel,
+            cachingModel,
+            reviewScope,
+            policy,
+            allowInProjectEdits,
+            stats,
+            cache,
+            programs,
+            semantic: options.semanticCache === true,
+          },
           log,
         );
       } catch (err) {
@@ -123,6 +140,8 @@ export default Plugin.define({
 
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;
+  /** The model the cache tier asks, when it is not the reviewer's model. */
+  cachingModel: ReviewerModel | undefined;
   reviewScope: "all" | "prompts";
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
@@ -253,6 +272,11 @@ async function evaluate(
     }
   }
 
+  // **The candidate the number found but did not answer.** It is alike
+  // enough to be worth a model's opinion and not alike enough to be
+  // answered by the number, so it goes to the middle band.
+  let assisted: CacheEntry | undefined;
+
   // **The context a verdict is remembered under.** It carries what the user
   // asked and what the agent last proposed - the two things the reviewer
   // reads that decide whether the act was authorized. A change to either is
@@ -296,23 +320,35 @@ async function evaluate(
         record("allow", true);
         return;
       }
-      // **A command written almost the same way.** The match is mechanical,
-      // and only an allowance is ever carried over - a denial that the user
-      // has since cleared in words must be judged again.
+      // **An act written almost the same way.** How alike it is decides the
+      // band it falls in: an act that is alike enough is answered outright,
+      // and one that is only somewhat alike is left to the model, because a
+      // number cannot say whether two changes are the same kind of change.
       //
       // **Only an act that reaches one thing is near-matched.** A patch
       // across three files has no single subject to compare, and matching it
       // by its first file would hand one file's verdict to a patch that
       // touches another.
       const single = subjects.length === 1 ? subjects[0] : undefined;
-      const similar = single === undefined ? undefined : deps.cache.findSimilar(kind, single, context, event.sessionID);
-      if (similar) {
+      const similar =
+        single === undefined
+          ? undefined
+          : deps.cache.findSimilar(kind, single, context, event.sessionID, changes.get(event.resources[0]));
+      // **An act that is alike enough is answered by the number alone.**
+      if (similar && similar.score >= deps.cache.threshold) {
         event.effect = "allow";
-        event.message = `auto-approved (cached): ${similar.reason}`;
-        deps.cache.hit(subjects, event.sessionID, similar);
+        event.message = `auto-approved (cached): ${similar.entry.reason}`;
+        deps.cache.hit(subjects, event.sessionID, similar.entry);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
         record("allow", true);
         return;
+      }
+      // **An act that is only somewhat alike is left to the model.** The
+      // number says how close the two are, and it cannot say whether two
+      // changes are the same kind of change - so the act is put in front of
+      // the model, and the model only picks which candidate it is.
+      if (similar && similar.score >= ASSISTED_THRESHOLD) {
+        assisted = similar.entry;
       }
     }
   }
@@ -347,10 +383,23 @@ async function evaluate(
     // text it read earlier, which is text an attacker wrote. So a request
     // that names the answer format never reaches the model.
     safeForModel(context);
-  if (cacheable && deps.semantic && askable && (kind === "external_directory" || kind === "webfetch")) {
-    const candidates = deps.cache.candidates(kind, single as string, event.sessionID, context, MAX_CANDIDATES);
-    if (candidates.length > 0) {
-      const matched = await semanticMatch(ctx, deps, event, kind, single as string, context, candidates, log);
+  if (cacheable && deps.semantic && askable && (kind === "external_directory" || kind === "webfetch" || kind === "edit")) {
+    const candidates = deps.cache.candidates(
+      kind,
+      single as string,
+      event.sessionID,
+      context,
+      MAX_CANDIDATES,
+      changes.get(event.resources[0]),
+    );
+    // **The candidate the number found is offered too.** It is alike enough
+    // to be worth a model's opinion, and the model picks which candidate the
+    // act is - so it is put in front of the model with the rest.
+    const list = assisted && !candidates.some((candidate) => candidate.entry === assisted)
+      ? [{ entry: assisted, score: ASSISTED_THRESHOLD }, ...candidates]
+      : candidates;
+    if (list.length > 0) {
+      const matched = await semanticMatch(ctx, deps, event, kind, single as string, context, list, log);
       if (matched) {
         event.effect = "allow";
         event.message = `auto-approved (semantic cache): ${matched.reason}`;
@@ -378,6 +427,11 @@ async function evaluate(
       kind,
       command: subject,
       subjects: [...subjects],
+      // **The change is remembered with the verdict.** A file is judged by
+      // what is written in it, and two changes to one file are alike to the
+      // extent they write the same thing - so the change is kept, and the
+      // comparison says which band a later act falls in.
+      content: changes.get(event.resources[0]),
       context,
       sessionID: event.sessionID,
       reason: event.message ?? "auto-approved",
@@ -533,21 +587,22 @@ async function semanticMatch(
   kind: CacheKind,
   subject: string,
   request: string,
-  candidates: CacheEntry[],
+  candidates: { entry: CacheEntry; score: number }[],
   log: ReturnType<typeof createLogger>,
 ): Promise<CacheEntry | undefined> {
   const match = { action: event.action, subject, request };
+  const entries = candidates.map((candidate) => candidate.entry);
   // **The answer is read against the list the model was shown.** A prompt
   // that dropped a candidate would renumber the ones after it, so the answer
   // has to be read against the same list - or the number names a different
   // act than the one the model meant.
-  const shown = shownCandidates(match, candidates);
+  const shown = shownCandidates(match, entries);
   if (shown.length === 0) return undefined;
-  const prompt = buildMatchPrompt(match, candidates);
+  const prompt = buildMatchPrompt(match, entries);
   let text: string | undefined;
   try {
     const answer = await withTimeout(
-      ctx.generate.text({ prompt, model: deps.reviewerModel ?? null }),
+      ctx.generate.text({ prompt, model: deps.cachingModel ?? null }),
       MATCH_TIMEOUT_MS,
     );
     text = answer.text;

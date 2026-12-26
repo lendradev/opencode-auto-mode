@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ASSISTED_THRESHOLD,
   cacheKey,
   commandTargets,
   commandVerbs,
@@ -107,7 +108,7 @@ describe("cache", () => {
     });
     const found = cache.findSimilar("shell", "bun test src", "run the tests", "s1");
     assert.ok(found);
-    assert.equal(found.reason, "test run");
+    assert.equal(found.entry.reason, "test run");
   });
 
   it("a different verb is not the same act", () => {
@@ -238,8 +239,23 @@ describe("subjects", () => {
   });
 
   it("a URL is placed by its own directory", () => {
+    // A URL without a query names a directory, and the last segment is the
+    // file inside it.
     assert.equal(urlDirectory("example.com/docs/page"), "example.com/docs");
-    assert.equal(urlDirectory("https://example.com/docs/page"), "example.com/docs");
+    assert.equal(urlDirectory("https://example.com/docs/page"), "https://example.com/docs");
+  });
+
+  it("a URL with a query names a page, so its whole path is part of it", () => {
+    // `?page=1` says which view of the page is fetched, and the path says
+    // which page - so two different pages must not share one place.
+    assert.notEqual(urlDirectory("https://example.com/a?id=1"), urlDirectory("https://example.com/b?id=1"));
+    assert.notEqual(urlDirectory("https://example.com/a?id=1"), urlDirectory("https://example.com/other?id=1"));
+  });
+
+  it("a page fetched over one transport is not the same place", () => {
+    // The host's own wildcard keeps http and https apart, so the cache does
+    // too.
+    assert.notEqual(urlDirectory("https://example.com/x"), urlDirectory("http://example.com/x"));
   });
 
   it("a subject is compared in the form it is remembered in", () => {
@@ -266,16 +282,69 @@ describe("subjects", () => {
     cache.set("k1", {
       kind: "edit",
       command: "/docs/plan.md",
+      content: "adding a heading",
       context: "write the plan",
       sessionID: "s1",
       reason: "r",
       expiresAt: 0,
     });
-    // The same file.
-    assert.ok(cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1"));
+    // The same file, changed the same way.
+    const same = cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1", "adding a heading");
+    assert.ok(same);
+    assert.equal(same.entry.reason, "r");
     // A different file in the same directory - alike in characters, different
     // on disk.
-    assert.equal(cache.findSimilar("edit", "/docs/plan2.md", "write the plan", "s1"), undefined);
+    assert.equal(cache.findSimilar("edit", "/docs/plan2.md", "write the plan", "s1", "adding a heading"), undefined);
+  });
+});
+
+describe("the three bands", () => {
+  it("the same change to one file is the mechanical band", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "edit",
+      command: "/docs/plan.md",
+      content: "adding a heading",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    const found = cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1", "adding a heading");
+    assert.ok(found);
+    // The number alone answers it, so no model is asked.
+    assert.ok(found.score >= cache.threshold);
+  });
+
+  it("a change that is not alike enough is nobody's band", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "edit",
+      command: "/docs/plan.md",
+      content: "adding a heading",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    // A change with nothing in common with the other one.
+    const found = cache.findSimilar("edit", "/docs/plan.md", "write the plan", "s1", "zzz");
+    assert.ok(!found || found.score < ASSISTED_THRESHOLD);
+  });
+
+  it("a directory is left to the model, never to the number", () => {
+    // A tree inside a tree the reviewer opened is the same act only when
+    // the model says so.
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "external_directory",
+      command: "/docs/*",
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    assert.equal(cache.findSimilar("external_directory", "/docs/sub", "write the plan", "s1"), undefined);
   });
 });
 
@@ -302,7 +371,12 @@ describe("the mechanical gate", () => {
   it("offers a command only when the verbs match", () => {
     const cache = createCache();
     cache.set("k1", entry({ kind: "shell", command: "bun test" }));
-    assert.equal(cache.candidates("shell", "bun test --watch", "s1", "write the plan").length, 1);
+    // A command that is not alike enough is not offered at all - the model
+    // would only be guessing, and the reviewer decides.
+    assert.equal(cache.candidates("shell", "bun test --watch", "s1", "write the plan").length, 0);
+    // The same command is.
+    assert.equal(cache.candidates("shell", "bun test", "s1", "write the plan").length, 1);
+    // A command with another verb is not the same act.
     assert.equal(cache.candidates("shell", "rm -rf /tmp/x", "s1", "write the plan").length, 0);
   });
 

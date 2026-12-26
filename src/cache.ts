@@ -44,6 +44,15 @@ export interface CacheEntry {
   command: string;
   /** The subjects of the act, one per resource, in the order the host named them. */
   subjects?: string[];
+  /**
+   * The change the reviewer judged, when the act was one.
+   *
+   * **A file is judged by what is written in it.** The path names the file,
+   * and the change is what the reviewer reads - so the change is kept, and
+   * two changes are compared by how alike they are. That comparison is what
+   * says whether the two are the same act.
+   */
+  content?: string;
   /** The user's newest message, which is what the command was for. */
   context: string;
   /** The session the judgment was made in. */
@@ -58,8 +67,20 @@ export interface SemanticCache {
   /** The entry for this exact command in this exact context. */
   get(key: string): CacheEntry | undefined;
   set(key: string, entry: CacheEntry): void;
-  /** An entry that is similar enough to stand in for the key. */
-  findSimilar(kind: CacheKind, command: string, context: string, sessionID: string): CacheEntry | undefined;
+  /**
+   * An entry that is alike enough to stand in for the key, and how alike.
+   *
+   * **The score is the band.** A number cannot say whether two changes are
+   * the same kind of change - so the score says how alike they are, and the
+   * band the act falls in follows from it.
+   */
+  findSimilar(
+    kind: CacheKind,
+    command: string,
+    context: string,
+    sessionID: string,
+    content?: string,
+  ): { entry: CacheEntry; score: number } | undefined;
   /**
    * The entries a second, semantic lookup may choose between.
    *
@@ -73,7 +94,14 @@ export interface SemanticCache {
    * made for one request is not a verdict for another, so only the entries
    * judged under the request being served now are offered.
    */
-  candidates(kind: CacheKind, subject: string, sessionID: string, request: string, limit?: number): CacheEntry[];
+  candidates(
+    kind: CacheKind,
+    subject: string,
+    sessionID: string,
+    request: string,
+    limit?: number,
+    content?: string,
+  ): { entry: CacheEntry; score: number }[];
   /**
    * Records that the reviewer refused an act.
    *
@@ -119,6 +147,17 @@ export interface SemanticCache {
  * cost the most tokens - do not go through this bar at all: they hit the key.
  */
 export const SIMILARITY_THRESHOLD = 0.9;
+
+/**
+ * The similarity below which a model is not asked.
+ *
+ * **Two acts that are this alike are the same act, and two that are not are
+ * not.** Above the bar the mechanical tier answers on its own; below it the
+ * model is asked, because a number cannot say whether two changes are the
+ * same kind of change; and under this floor neither the number nor the
+ * model is asked, and the reviewer decides.
+ */
+export const ASSISTED_THRESHOLD = 0.76;
 
 /**
  * The lifetime a command gets the first time it is cleared.
@@ -300,6 +339,10 @@ function walksOut(subject: string): boolean {
  * parsed.
  */
 export function urlDirectory(url: string): string {
+  // **The scheme is part of it.** A page fetched over http and the same page
+  // fetched over https are two pages - they are fetched over different
+  // transports - so a verdict for one is not a verdict for the other.
+  const scheme = url.match(/^([a-z]+):\/\//i)?.[1]?.toLowerCase() ?? "";
   const withoutScheme = url.replace(/^[a-z]+:\/\//i, "");
   const slash = withoutScheme.indexOf("/");
   if (slash === -1) return withoutScheme.toLowerCase();
@@ -308,7 +351,15 @@ export function urlDirectory(url: string): string {
   const path = rest.split("?")[0];
   const query = rest.includes("?") ? rest.slice(rest.indexOf("?") + 1) : "";
   const parts = path.split("/").filter(Boolean);
-  return `${host.toLowerCase()}/${parts.slice(0, -1).join("/")}${query ? `?${query}` : ""}`;
+  // **A URL with a query names a page, so its whole path is part of it.**
+  // `?page=1` says which view of the page is fetched, and the path says
+  // which page - so dropping the last segment would put `/a?id=1` and
+  // `/b?id=1` in one place, and two different pages would share one pool of
+  // candidates. A URL without a query names a directory, and the last
+  // segment is the file inside it.
+  const directory = query ? parts.join("/") : parts.slice(0, -1).join("/");
+  const page = `${host.toLowerCase()}/${directory}${query ? `?${query}` : ""}`;
+  return scheme ? `${scheme}://${page}` : page;
 }
 
 /**
@@ -329,12 +380,15 @@ export function comparableSubject(kind: CacheKind, resource: string, content?: s
   if (kind === "webfetch") return normalizeUrl(resource);
   if (kind === "shell") return subjectOf(resource);
   if (kind === "edit" && content !== undefined) {
-    // **The content is a digest, not the text.** The key only has to tell
-    // two edits apart, and the text itself would make the key long.
+    // **The file's content is the act.** A file's path names the file, and
+    // the file is the same file whatever is in it - but what the agent
+    // writes is what the reviewer judges, so the act is the path *and* the
+    // change, and the change is a digest of it.
     return `${fileSubject(resource)}#${createHash("sha256").update(content).digest("hex").slice(0, 32)}`;
   }
   return fileSubject(resource);
 }
+
 
 /**
  * A subject, in the form a refusal is remembered under.
@@ -363,6 +417,23 @@ export function stripChangeDigest(subject: string): string {
   if (hash === -1) return subject;
   const tail = subject.slice(hash + 1);
   return /^[0-9a-f]{32}$/.test(tail) ? subject.slice(0, hash) : subject;
+}
+
+/**
+ * How alike two changes are, from zero to one.
+ *
+ * **A change is compared by its text.** Two edits that write the same thing
+ * are the same act, and two that write different things are not - and how
+ * close they are decides the band the act falls in.
+ *
+ * **A change that is not known is not alike to anything.** An act whose
+ * change the host did not carry has no change to compare, so it scores
+ * nothing and goes to the reviewer.
+ */
+export function changeSimilarity(left: string | undefined, right: string | undefined): number {
+  if (left === undefined || right === undefined) return 0;
+  if (left === right) return 1;
+  return similarity(left, right);
 }
 
 /**
@@ -590,6 +661,10 @@ export function normalizeUrl(url: string): string {
 export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?: number): SemanticCache {
   const entries = new Map<string, CacheEntry>();
   const bar = resolveThreshold(threshold);
+  // **The floor below which the model is not asked.** An act that is not
+  // this alike to a candidate is not the same kind of act, and a model
+  // asked about it would only be guessing.
+  const assisted = ASSISTED_THRESHOLD;
   const base = typeof baseTtlMs === "number" && Number.isFinite(baseTtlMs) && baseTtlMs > 0
     ? baseTtlMs
     : BASE_TTL_MS;
@@ -784,9 +859,9 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         if (touches) denied.delete(key);
       }
     },
-    findSimilar(kind, command, context, sessionID) {
+    findSimilar(kind, command, context, sessionID, content) {
       let best: CacheEntry | undefined;
-      let bestScore = bar;
+      let bestScore = 0;
       // **Both sides are compared in the form they are remembered in.** The
       // entry holds a URL without its scheme and a path with its separators
       // folded, so a raw resource compared against it would never look alike
@@ -810,23 +885,35 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // matching it by its first file would hand one file's verdict to a
         // patch that touches another.
         if ((entry.subjects?.length ?? 1) > 1) continue;
-        // **A path is its own identity.** `plan.md` and `plan2.md` are alike
-        // in their characters and different files on disk, and `/docs/*` and
-        // `/docs2/*` are alike in their characters and different trees - so a
-        // path only ever answers for itself. The near match is for commands,
-        // whose identity is what they do rather than what they are named.
-        if (isFileKind(kind)) {
-          if (entry.command !== subject) continue;
-          if (entry.context !== context) continue;
-          return entry;
+        // Both sides have to match: the act, and the context it was made
+        // under. The context is matched exactly - it carries what the user
+        // asked and what the agent last proposed, and the reviewer reads
+        // both, so a change to either is a change to what it would decide.
+        if (entry.context !== context) continue;
+        // **A file is alike by what it changes.** The path names the file and
+        // the change says what the reviewer judged - so two changes to one
+        // file are compared by how alike the changes are, and that number is
+        // the band the act falls in. The path alone is not the act: the same
+        // file written differently is a different change.
+        //
+        // **A directory is never near-matched here.** A tree inside a tree
+        // the reviewer opened is the same act only when the model says so -
+        // and that is the middle band, not this one.
+        if (kind === "external_directory") continue;
+        if (kind === "edit") {
+          if (fileSubject(entry.command) !== fileSubject(subject)) continue;
+          const changeScore = changeSimilarity(entry.content, content);
+          if (changeScore <= bestScore) continue;
+          best = entry;
+          bestScore = changeScore;
+          continue;
         }
         // Both sides have to match: the command, and the context it was made
         // under. The context is matched exactly - it carries what the user
         // asked and what the agent last proposed, and the reviewer reads
         // both, so a change to either is a change to what it would decide.
         const commandScore = similarity(entry.command, subject);
-        if (commandScore < bestScore) continue;
-        if (entry.context !== context) continue;
+        if (commandScore <= bestScore) continue;
         // The verbs have to match too - a URL has none, so a URL is matched on
         // its own text alone.
         if (kind === "shell" && verbs.join(" ") !== commandVerbs(entry.command).join(" ")) continue;
@@ -840,15 +927,14 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // one documentation site are alike enough to compare, but a page of
         // the site and a download from it are not.
         if (kind === "webfetch" && urlDirectory(entry.command) !== urlDirectory(subject)) continue;
-        if (commandScore > bestScore) {
-          best = entry;
-          bestScore = commandScore;
-        }
+        best = entry;
+        bestScore = commandScore;
       }
-      return best;
+      if (!best) return undefined;
+      return { entry: best, score: bestScore };
     },
-    candidates(kind, subject, sessionID, request: string, limit = 8) {
-      const found: CacheEntry[] = [];
+    candidates(kind, subject, sessionID, request: string, limit = 8, content) {
+      const found: { entry: CacheEntry; score: number }[] = [];
       const wanted = kind === "shell" ? commandVerbs(subject) : [];
       for (const [key, entry] of [...entries.entries()]) {
         if (!alive(entry)) {
@@ -898,9 +984,26 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         if (kind === "shell" && wanted.join(" ") !== commandVerbs(entry.command).join(" ")) continue;
         if (kind === "webfetch" && urlDirectory(entry.command) !== urlDirectory(subject)) continue;
         if (isFileKind(kind) && !covers(place(entry.command, kind), place(subject, kind))) continue;
-        found.push(entry);
+        // **How alike the two acts are is the score.** The score is the band:
+        // an act alike enough was answered by the number alone, and one that
+        // is only somewhat alike is left to the model - and one that is not
+        // alike enough at all is not offered either, because the model would
+        // only be guessing.
+        const score = isFileKind(kind)
+          ? kind === "external_directory"
+            ? samePlace(place(entry.command, kind), place(subject, kind))
+              ? 1
+              : 0
+            : changeSimilarity(entry.content, content)
+          : similarity(entry.command, subject);
+        if (score < assisted) continue;
+        found.push({ entry, score });
         if (found.length >= limit) break;
       }
+      // **The closest act is offered first.** A list cut short by the cap
+      // would otherwise cut the closest one, and the model would be asked
+      // about acts that are not like the one it is judging.
+      found.sort((left, right) => right.score - left.score);
       return found;
     },
     get size() {
