@@ -281,6 +281,20 @@ export function comparableSubject(kind: CacheKind, resource: string): string {
 }
 
 /**
+ * A subject, in the form a refusal is remembered under.
+ *
+ * **A directory and its own glob are one act.** The host writes a directory
+ * act as `<dir>/*`, but the same directory can be written bare - and a
+ * refusal for one has to be a refusal for the other, or the act walks back
+ * in through the other spelling.
+ */
+function deniedSubject(kind: CacheKind, subject: string): string {
+  const folded = comparableSubject(kind, subject);
+  if (kind !== "external_directory") return folded;
+  return folded.replace(/\/\*$/, "");
+}
+
+/**
  * The character pairs of a string.
  */
 function bigrams(text: string): Set<string> {
@@ -420,9 +434,14 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
    * **The act and the session, and nothing else.** A refusal is about this
    * act - the same act in another session is another session's business, and
    * the same act under another request is still the same act.
+   *
+   * **A directory and the directory's own glob are one act.** The host
+   * writes a directory act as `<dir>/*`, but the same directory can be
+   * written bare - so the trailing glob is folded away, and a refusal for
+   * one is a refusal for the other.
    */
   const deniedKey = (kind: CacheKind, subject: string, sessionID: string) =>
-    `${sessionID}\u0000${kind}\u0000${comparableSubject(kind, subject)}`;
+    `${sessionID}\u0000${kind}\u0000${deniedSubject(kind, subject)}`;
 
   /**
    * Counts a sighting and returns the lifetime it earns.

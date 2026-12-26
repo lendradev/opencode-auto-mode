@@ -330,4 +330,15 @@ describe("the refusal registry", () => {
     cache.clearDenied("edit", "/docs/plan.md", "s1");
     assert.equal(cache.isDenied("edit", "/docs/plan.md", "s1"), false);
   });
+
+  it("a directory and its own glob are one refusal", () => {
+    const cache = createCache();
+    cache.markDenied("external_directory", "/docs/secrets/*", "s1");
+    // The same directory, written bare.
+    assert.equal(cache.isDenied("external_directory", "/docs/secrets", "s1"), true);
+    // The same directory, written as its glob.
+    assert.equal(cache.isDenied("external_directory", "/docs/secrets/*", "s1"), true);
+    // Another directory.
+    assert.equal(cache.isDenied("external_directory", "/docs/public/*", "s1"), false);
+  });
 });
