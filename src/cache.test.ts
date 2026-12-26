@@ -160,8 +160,28 @@ describe("cache", () => {
     const first = { kind: "shell" as const, command: "bun test", context: "c", sessionID: "s", reason: "r", expiresAt: 0 };
     cache.set("k1", first);
     const shortLife = first.expiresAt - Date.now();
-    cache.hit("bun test", "s", first);
+    cache.hit(["bun test"], "s", first);
     assert.ok(first.expiresAt - Date.now() > shortLife);
+  });
+
+  it("an act that reaches two things is counted as the act it is", () => {
+    // The count has to agree with the count the entry was stored under - or
+    // the lifetime an act earns is not the lifetime it was given.
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "shell",
+      command: "a | b",
+      subjects: ["a", "b"],
+      context: "c",
+      sessionID: "s",
+      reason: "r",
+      expiresAt: 0,
+    });
+    const entry = cache.get("k1");
+    assert.ok(entry);
+    const before = entry.expiresAt - Date.now();
+    cache.hit(["a", "b"], "s", entry);
+    assert.ok(entry.expiresAt - Date.now() >= before);
   });
 
   it("the cache is bounded and drops the oldest entry", () => {
@@ -475,6 +495,19 @@ describe("the refusal registry", () => {
     assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), true);
     cache.clearDenied("shell", ["npm run build2"], "s1");
     assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), false);
+  });
+
+  it("a refusal is lifted by the user's consent in every act it covers", () => {
+    const cache = createCache();
+    // A refusal for one spelling covers the act written another way.
+    cache.markDenied("shell", ["npm run build"], "s1");
+    assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), true);
+    // The user's own words lift the refusal - and they have to lift it in
+    // every act the refusal covered, or the act stays blocked after the user
+    // allowed it.
+    cache.clearDenied("shell", ["npm run build2"], "s1");
+    assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), false);
+    assert.equal(cache.isDenied("shell", ["npm run build"], "s1"), false);
   });
 
   it("a refusal covers the same act written another way", () => {

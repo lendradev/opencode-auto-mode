@@ -100,8 +100,13 @@ export interface SemanticCache {
    * **A command the agent keeps running is a command this task keeps
    * needing**, so its entry lives longer - and the entry that answered it is
    * the one whose lifetime grows.
+   *
+   * **The act is its subjects, not one string.** The count a sighting earns
+   * has to agree with the count the entry was stored under, or the lifetime
+   * an act earns is not the lifetime it was given - and a joined string and
+   * the subjects it joins are two different counts.
    */
-  hit(command: string | readonly string[], sessionID: string, matched?: CacheEntry): void;
+  hit(subjects: readonly string[], sessionID: string, matched?: CacheEntry): void;
   readonly size: number;
   readonly threshold: number;
 }
@@ -397,6 +402,36 @@ export function similarity(left: string, right: string): number {
 }
 
 /**
+ * Whether two acts are the same act, written two ways.
+ *
+ * **A refusal has to cover the acts that are the same act, and the user's
+ * consent has to lift exactly those.** So the two questions ask the same
+ * question, and they ask it here - once - so a refusal cannot cover an act
+ * that consent does not reach.
+ *
+ * **The same act, written another way.** A shell act is compared by its verbs
+ * as well as its characters, so a refusal for one spelling covers the other.
+ *
+ * **In the same place.** A path that is merely alike in its characters is a
+ * different file, so the places have to match before the characters are
+ * compared.
+ *
+ * **A file is its own identity.** `cache.ts` and `cache2.ts` are alike in
+ * their characters and different files - so a refusal for one never covers
+ * the other, and only a command is near-matched. A directory and its own
+ * glob are one directory, so they are compared in the folded form.
+ */
+function sameAct(kind: CacheKind, left: string, right: string, bar: number): boolean {
+  if (kind === "shell" && commandVerbs(left).join(" ") !== commandVerbs(right).join(" ")) return false;
+  if (isFileKind(kind)) {
+    if (!samePlace(place(left, kind), place(right, kind))) return false;
+    return deniedSubject(kind, left) === deniedSubject(kind, right);
+  }
+  if (kind === "webfetch" && urlDirectory(left) !== urlDirectory(right)) return false;
+  return similarity(left, right) >= bar;
+}
+
+/**
  * The verbs a command runs.
  *
  * **A similarity score does not know what a command does.** `cat .env.local`
@@ -658,32 +693,10 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
       if (!key.startsWith(`${sessionID}\u0000${kind}\u0000`)) continue;
       for (const refusedSubject of record.subjects) {
         for (const subject of subjects) {
-          // **The same act, written another way.** A shell act is compared by
-          // its verbs as well as its characters, so a refusal for one spelling
-          // covers the other.
-          if (kind === "shell" && commandVerbs(refusedSubject).join(" ") !== commandVerbs(subject).join(" ")) continue;
-          // **In the same place.** A path that is merely alike in its
-          // characters is a different file, so the places have to match
-          // before the characters are compared.
-          if (isFileKind(kind) && !samePlace(place(refusedSubject, kind), place(subject, kind))) continue;
-          // **A file is its own identity.** `cache.ts` and `cache2.ts` are
-          // alike in their characters and different files - so a refusal for
-          // one never covers the other, and only a command is near-matched.
-          // A directory and its own glob are one directory, so they are
-          // compared in the folded form.
-          if (isFileKind(kind)) {
-            if (deniedSubject(kind, refusedSubject) === deniedSubject(kind, subject)) {
-              record.expiresAt = Date.now() + MAX_TTL_MS;
-              return true;
-            }
-            continue;
-          }
-          if (kind === "webfetch" && urlDirectory(refusedSubject) !== urlDirectory(subject)) continue;
-          if (similarity(refusedSubject, subject) >= bar) {
-            // **The refusal slides with the act it is still meeting.**
-            record.expiresAt = Date.now() + MAX_TTL_MS;
-            return true;
-          }
+          if (!sameAct(kind, refusedSubject, subject, bar)) continue;
+          // **The refusal slides with the act it is still meeting.**
+          record.expiresAt = Date.now() + MAX_TTL_MS;
+          return true;
         }
       }
     }
@@ -714,12 +727,11 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         entries.delete(oldest.value);
       }
     },
-    hit(command, sessionID, matched) {
+    hit(subjects, sessionID, matched) {
       // **The act that was run counts as a sighting**, and the entry that
       // answered it gets the longer life the sighting earns. The entry is
       // the one for the act it was matched to, so a near match grows the
       // entry the near match found.
-      const subjects = Array.isArray(command) ? command : [command];
       const count = sighting(sessionID, subjects);
       if (!matched) return;
       matched.expiresAt = Date.now() + ttlForPopularity(count, base);
@@ -758,11 +770,16 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
       for (const item of subjects) {
         denied.delete(deniedKey(kind, item, sessionID));
       }
-      // A refusal recorded under any of the act's subjects goes too.
+      // **A refusal that covers the act goes too.** A refusal for
+      // `npm run build` covers `npm run build2`, because the two are the same
+      // act written another way - so the user's consent has to lift it the
+      // same way. A refusal that survived only in the spelling it was
+      // recorded under would keep the act blocked for the whole lifetime of
+      // the refusal, after the user allowed it.
       for (const [key, record] of [...denied.entries()]) {
         if (!key.startsWith(`${sessionID}\u0000${kind}\u0000`)) continue;
         const touches = record.subjects.some((item) =>
-          subjects.some((wanted) => deniedSubject(kind, wanted) === item),
+          subjects.some((wanted) => sameAct(kind, item, deniedSubject(kind, wanted), bar)),
         );
         if (touches) denied.delete(key);
       }
