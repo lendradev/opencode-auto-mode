@@ -5,7 +5,7 @@ import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript, requestContext, shellVerdictContext, verdictContext } from "./transcript.js";
-import { ASSISTED_THRESHOLD, cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
+import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
 import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, safeForModel, shownCandidates } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
@@ -43,7 +43,7 @@ export default Plugin.define({
       /** The model the cache tier asks, when it is not the reviewer's model. */
       cachingModel?: ReviewerModel;
       review?: "all" | "prompts";
-      cache?: { similarityThreshold?: number; baseTtlMs?: number; limit?: number };
+      cache?: { similarityThreshold?: number; baseTtlMs?: number; limit?: number; assistedThreshold?: number };
       semanticCache?: boolean;
     } & PolicyOptions & { allowInProjectEdits?: boolean };
     const reviewerModel = options.model;
@@ -62,6 +62,7 @@ export default Plugin.define({
       options.cache?.limit,
       options.cache?.similarityThreshold,
       options.cache?.baseTtlMs,
+      options.cache?.assistedThreshold,
     );
     // The verdicts given to Code Mode programs, kept under the call that
     // carried the program so the calls inside it inherit them.
@@ -347,7 +348,7 @@ async function evaluate(
       // number says how close the two are, and it cannot say whether two
       // changes are the same kind of change - so the act is put in front of
       // the model, and the model only picks which candidate it is.
-      if (similar && similar.score >= ASSISTED_THRESHOLD) {
+      if (similar && similar.score >= deps.cache.assistedThreshold) {
         assisted = similar.entry;
       }
     }
@@ -396,7 +397,7 @@ async function evaluate(
     // to be worth a model's opinion, and the model picks which candidate the
     // act is - so it is put in front of the model with the rest.
     const list = assisted && !candidates.some((candidate) => candidate.entry === assisted)
-      ? [{ entry: assisted, score: ASSISTED_THRESHOLD }, ...candidates]
+      ? [{ entry: assisted, score: deps.cache.assistedThreshold }, ...candidates]
       : candidates;
     if (list.length > 0) {
       const matched = await semanticMatch(ctx, deps, event, kind, single as string, context, list, log);

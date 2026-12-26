@@ -117,6 +117,9 @@ no separate registration needed.
   (it dies with the server), so nothing is written to disk.
   - **`similarityThreshold`** (default `0.9`) — how alike two commands have
     to be to share a verdict.
+  - **`assistedThreshold`** (default `0.69`) — the floor below which the
+    model is not asked. An act that is this alike to an approved one is put
+    in front of the model; one that is less alike goes to the reviewer.
   - **`baseTtlMs`** (default `60000`) — the lifetime a command gets the
     first time it is cleared.
   - **`limit`** (default `200`) — how many commands the cache holds. The

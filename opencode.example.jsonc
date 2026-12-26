@@ -38,6 +38,17 @@
         // the same way.
         "cachingModel": { "id": "claude-haiku-4-5", "providerID": "devcode" },
 
+        // The cache's own numbers.
+        // "cache": {
+        //   "similarityThreshold": 0.9,  // the mechanical band: alike enough to
+        //                               // answer without a model
+        //   "assistedThreshold": 0.69,   // the assisted band: alike enough to
+        //                               // put in front of the model; below it
+        //                               // the reviewer decides
+        //   "baseTtlMs": 60000,          // how long a first sighting lives
+        //   "limit": 200                 // how many acts the cache holds
+        // },
+
         // How much of each rule goes into the prompt.
         // "full" (default) - the whole rule.
         // "compact" - the name and the condition only.

@@ -137,6 +137,8 @@ export interface SemanticCache {
   hit(subjects: readonly string[], sessionID: string, matched?: CacheEntry): void;
   readonly size: number;
   readonly threshold: number;
+  /** The floor below which the model is not asked. */
+  readonly assistedThreshold: number;
 }
 
 /**
@@ -157,7 +159,7 @@ export const SIMILARITY_THRESHOLD = 0.9;
  * same kind of change; and under this floor neither the number nor the
  * model is asked, and the reviewer decides.
  */
-export const ASSISTED_THRESHOLD = 0.76;
+export const ASSISTED_THRESHOLD = 0.69;
 
 /**
  * The lifetime a command gets the first time it is cleared.
@@ -183,6 +185,19 @@ export const CACHE_LIMIT = 200;
 export function resolveThreshold(value?: number): number {
   if (typeof value !== "number" || Number.isNaN(value)) return SIMILARITY_THRESHOLD;
   if (value <= 0 || value > 1) return SIMILARITY_THRESHOLD;
+  return value;
+}
+
+/**
+ * The floor below which the model is not asked.
+ *
+ * **A number the user wrote is a number they meant.** The same rule as the
+ * bar above: only a value that is not a threshold at all falls back on the
+ * default.
+ */
+export function resolveAssistedThreshold(value?: number): number {
+  if (typeof value !== "number" || Number.isNaN(value)) return ASSISTED_THRESHOLD;
+  if (value <= 0 || value > 1) return ASSISTED_THRESHOLD;
   return value;
 }
 
@@ -658,13 +673,18 @@ export function normalizeUrl(url: string): string {
  * session runs a handful of commands at a time, so the bound is generous
  * enough that nothing is dropped in practice.
  */
-export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?: number): SemanticCache {
+export function createCache(
+  limit = CACHE_LIMIT,
+  threshold?: number,
+  baseTtlMs?: number,
+  assistedThreshold?: number,
+): SemanticCache {
   const entries = new Map<string, CacheEntry>();
   const bar = resolveThreshold(threshold);
   // **The floor below which the model is not asked.** An act that is not
   // this alike to a candidate is not the same kind of act, and a model
   // asked about it would only be guessing.
-  const assisted = ASSISTED_THRESHOLD;
+  const assisted = resolveAssistedThreshold(assistedThreshold);
   const base = typeof baseTtlMs === "number" && Number.isFinite(baseTtlMs) && baseTtlMs > 0
     ? baseTtlMs
     : BASE_TTL_MS;
@@ -1011,6 +1031,9 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
     },
     get threshold() {
       return bar;
+    },
+    get assistedThreshold() {
+      return assisted;
     },
   };
 }

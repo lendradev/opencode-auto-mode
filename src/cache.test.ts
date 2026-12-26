@@ -11,6 +11,7 @@ import {
   normalize,
   place,
   resolveThreshold,
+  resolveAssistedThreshold,
   samePlace,
   sameTarget,
   similarity,
@@ -70,6 +71,19 @@ describe("cache", () => {
     assert.equal(resolveThreshold(0), 0.9);
     assert.equal(resolveThreshold(2), 0.9);
     assert.equal(resolveThreshold(0.95), 0.95);
+  });
+
+  it("the assisted floor only takes a number in range", () => {
+    assert.equal(resolveAssistedThreshold(undefined), 0.69);
+    assert.equal(resolveAssistedThreshold(0), 0.69);
+    assert.equal(resolveAssistedThreshold(2), 0.69);
+    assert.equal(resolveAssistedThreshold(0.8), 0.8);
+  });
+
+  it("the assisted floor is the one the user wrote", () => {
+    assert.equal(createCache().assistedThreshold, 0.69);
+    assert.equal(createCache(undefined, undefined, undefined, 0.8).assistedThreshold, 0.8);
+    assert.equal(createCache(undefined, undefined, undefined, 0).assistedThreshold, 0.69);
   });
 
   it("the lifetime grows with how often the command is seen", () => {
