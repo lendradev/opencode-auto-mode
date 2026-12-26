@@ -193,6 +193,7 @@ export function fileSubject(text: string): string {
     .trim()
     .replace(/\\/g, "/")
     .replace(/\/{2,}/g, "/")
+    .replace(/^\.\//, "")
     .replace(/\/+$/, "");
 }
 

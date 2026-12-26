@@ -170,6 +170,14 @@ describe("subjects", () => {
     assert.equal(fileSubject("/a/b/"), "/a/b");
   });
 
+  it("a path written relative and the same path absolute are one place", () => {
+    // The host writes an in-project path as `./src/a.ts` and an outside path
+    // as `/abs/a.ts` - and a path that starts with `./` names the same place
+    // as one that does not.
+    assert.equal(fileSubject("./src/a.ts"), "src/a.ts");
+    assert.equal(fileSubject("src/a.ts"), "src/a.ts");
+  });
+
   it("a directory glob and the directory are one place", () => {
     assert.equal(place("/a/b/*"), "/a/b");
     assert.equal(place("/a/b"), "/a");
