@@ -6,7 +6,7 @@ import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { extractTranscript, requestContext } from "./transcript.js";
 import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
-import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch } from "./semantic.js";
+import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, shownCandidates } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
@@ -392,7 +392,14 @@ async function semanticMatch(
   candidates: CacheEntry[],
   log: ReturnType<typeof createLogger>,
 ): Promise<CacheEntry | undefined> {
-  const prompt = buildMatchPrompt({ action: event.action, subject, request }, candidates);
+  const match = { action: event.action, subject, request };
+  // **The answer is read against the list the model was shown.** A prompt
+  // that dropped a candidate would renumber the ones after it, so the answer
+  // has to be read against the same list - or the number names a different
+  // act than the one the model meant.
+  const shown = shownCandidates(match, candidates);
+  if (shown.length === 0) return undefined;
+  const prompt = buildMatchPrompt(match, candidates);
   let text: string | undefined;
   try {
     const answer = await withTimeout(
@@ -409,12 +416,12 @@ async function semanticMatch(
     return undefined;
   }
   if (typeof text !== "string") return undefined;
-  const parsed = parseMatch(text, candidates);
+  const parsed = parseMatch(text, shown);
   if (parsed.index === undefined) {
     log.logJSON("semantic cache miss", { sessionID: event.sessionID, action: kind, verdict: parsed.verdict });
     return undefined;
   }
-  const matched = candidates[parsed.index];
+  const matched = shown[parsed.index];
   log.logJSON("semantic cache match", { sessionID: event.sessionID, action: kind, index: parsed.index });
   return matched;
 }
