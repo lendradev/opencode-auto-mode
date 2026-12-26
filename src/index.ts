@@ -170,8 +170,23 @@ async function evaluate(
   // all of them, and a verdict about one file is never the verdict about a
   // patch that also touches another.
   const kind = cacheKindOf(event.action);
-  const subjects = cacheableSubjects(event.action, event.resources);
-  const cacheable = kind !== undefined && subjects.length > 0;
+  const changes = editContent(event);
+  const subjects = cacheableSubjects(event.action, event.resources, changes);
+  // **An edit is only cacheable when its change is known.** A path names the
+  // file, but what the agent writes is what the reviewer judges - so an edit
+  // whose change the host did not carry is not remembered, because the act
+  // would be remembered by its file alone and two different edits to that
+  // file would share one verdict.
+  const editWithoutChange =
+    kind === "edit" &&
+    event.resources.some(
+      (resource) =>
+        typeof resource === "string" &&
+        resource &&
+        !changes.has(resource) &&
+        !changes.has(basename(resource)),
+    );
+  const cacheable = kind !== undefined && subjects.length > 0 && !editWithoutChange;
   const subject = cacheable ? subjects.join(" | ") : "";
 
   // **The subject is in the log.** The subject is what an act is remembered
@@ -246,7 +261,11 @@ async function evaluate(
   // **A command also carries the last call the agent made.** A command runs
   // what the agent wrote, so a payload that was rewritten since the last
   // verdict is a change to what the reviewer would decide.
-  const context = messages ? (kind === "shell" ? shellVerdictContext(messages) : verdictContext(messages)) : "";
+  const context = messages
+    ? kind === "shell"
+      ? shellVerdictContext(messages, subjects.join(" "))
+      : verdictContext(messages)
+    : "";
   const key = cacheable
     ? cacheKey({
         kind,
@@ -319,7 +338,15 @@ async function evaluate(
   // is the path the agent chose, so it is the agent's own text - and text
   // that reads as the answer format is text the model would read as an
   // answer. Such an act goes to the reviewer, which is the one that decides.
-  const askable = single !== undefined && safeForModel(single) && safeForModel(event.resources[0] as string);
+  const askable =
+    single !== undefined &&
+    safeForModel(single) &&
+    safeForModel(event.resources[0] as string) &&
+    // **The request reaches the model too.** The request is the user's newest
+    // message and the agent's last prose - and the agent's prose can carry
+    // text it read earlier, which is text an attacker wrote. So a request
+    // that names the answer format never reaches the model.
+    safeForModel(context);
   if (cacheable && deps.semantic && askable && (kind === "external_directory" || kind === "webfetch")) {
     const candidates = deps.cache.candidates(kind, single as string, event.sessionID, context, MAX_CANDIDATES);
     if (candidates.length > 0) {
@@ -410,8 +437,55 @@ function cacheKindOf(action: string): CacheKind | undefined {
  * **A URL is remembered by the page it names, not by its exact spelling.** A
  * path is remembered by the place it points at.
  */
-function subjectFor(kind: CacheKind, resource: string): string {
-  return comparableSubject(kind, resource);
+function subjectFor(kind: CacheKind, resource: string, content?: string): string {
+  return comparableSubject(kind, resource, content);
+}
+
+/**
+ * What the agent writes, as the reviewer reads it.
+ *
+ * **The host carries the change in the request's metadata.** A write or an
+ * edit names the file it touches, and the change it makes to it rides along
+ * as a diff - so the act is the path *and* the change, and a verdict about
+ * one change is never the verdict about another.
+ *
+ * **The diffs are matched to the files by name.** The host sends one diff
+ * per file it touches, so the change for a file is the diff that names that
+ * file. The names are the same names the host uses for the resources, so
+ * they match - and a diff that names a file the act does not reach is
+ * ignored.
+ *
+ * **A file with no diff of its own is remembered by its path alone.** That
+ * is the act the caller refuses to cache, because the path does not say what
+ * was written.
+ */
+function editContent(event: { resources: readonly string[]; metadata?: Record<string, unknown> }): Map<string, string> {
+  const found = new Map<string, string>();
+  const files = event.metadata?.["files"];
+  if (!Array.isArray(files)) return found;
+  const reached = new Set(event.resources);
+  for (const item of files) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    const file = record["file"];
+    const patch = record["patch"];
+    if (typeof file !== "string" || !file) continue;
+    if (typeof patch !== "string") continue;
+    // **A diff the act does not reach is not this act's diff.** A patch that
+    // moves a file names the file it moved to as well as the one it moved
+    // from, and the change belongs to the one the act touches.
+    if (!reached.has(file) && !reached.has(basename(file))) continue;
+    found.set(file, patch);
+  }
+  return found;
+}
+
+/**
+ * The last part of a path.
+ */
+function basename(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/");
+  return parts[parts.length - 1] ?? path;
 }
 
 /**
@@ -423,13 +497,23 @@ function subjectFor(kind: CacheKind, resource: string): string {
  * are the act, and the order is kept so two acts with the same resources in
  * a different order are still two acts.
  */
-function cacheableSubjects(action: string, resources: readonly string[]): string[] {
+function cacheableSubjects(
+  action: string,
+  resources: readonly string[],
+  content?: Map<string, string>,
+): string[] {
   const kind = cacheKindOf(action);
   if (kind === undefined) return [];
   const subjects: string[] = [];
   for (const resource of resources) {
     if (typeof resource !== "string" || !resource) continue;
-    subjects.push(subjectFor(kind, resource));
+    // **The change is looked up by the name the host used, and by the file's
+    // own name.** The host names a file the same way in the resources and in
+    // the diff - but a path written relative in one place and absolute in
+    // another is still the same file, so the last part of the name is tried
+    // too.
+    const change = content?.get(resource) ?? content?.get(basename(resource));
+    subjects.push(subjectFor(kind, resource, change));
   }
   return subjects;
 }

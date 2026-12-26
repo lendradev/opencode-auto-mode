@@ -220,11 +220,17 @@ The cache has two tiers, and the reviewer stands behind both.
 the command it runs, the page it fetches, the path it changes, the directory
 it opens — under the context it was made in, in the session it was made in.
 The same act under the same context is answered without a model call. A
-command is also answered by a near match: the characters have to be alike
-**and** the verbs have to be the same, so `cat .env.local` never answers for
-`mv .env.local .env.cache`. A file is only ever answered for itself, because
-`plan.md` and `plan2.md` are alike in their characters and different files on
-disk.
+command is also answered by a near match: the characters have to be alike,
+**the verbs have to be the same**, and **the target has to be the same** —
+so `cat .env.local` never answers for `mv .env.local .env.cache`, and
+`rm -rf /tmp/x` never answers for `rm -rf /tmp/y`. A file is only ever
+answered for itself, because `plan.md` and `plan2.md` are alike in their
+characters and different files on disk.
+
+**An edit is remembered by what it changes, not only by the file.** The
+reviewer judges the change the agent makes, so a verdict about adding a
+comment is never the verdict about rewriting the file — and an edit whose
+change the host did not carry is not remembered at all.
 
 **An act that reaches more than one thing is never matched by any of it.**
 The host sends one act with many resources — a patch across three files, a
@@ -237,7 +243,9 @@ that was made about one of its parts.
 under the user's newest message **and** the agent's last proposal — the two
 things that decide whether the act was authorized. A proposal that changes
 what the agent is about to do changes what the reviewer would decide, so the
-act is judged again.
+act is judged again. A command also carries the payload it runs: the digest
+of the last write to a file the command names, so a script the agent rewrote
+is judged again instead of running on the verdict of the version before it.
 
 **The semantic tier** (opt-in, `"semanticCache": true`) is a model call that
 answers one question: is this act the same act as one of the ones already
@@ -275,11 +283,13 @@ approved?
 
 **A refusal is remembered as a fact, not as an answer.** It is never served,
 but it stops the act from being served by an allowance made for something
-else. It covers the acts that are the same act — a refusal for
-`terraform destroy --force` covers `terraform destroy -force` — and it lives
-as long as the longest allowance, so it cannot lapse while an allowance for
-the same act is still alive. When the reviewer allows the act again — because
-the user's own words cleared the refusal — the refusal is forgotten.
+else. It holds **every subject of the act it was made for** — a refused chain
+refuses each of its commands — and it covers the acts that are the same act,
+so a refusal for `terraform destroy --force` covers
+`terraform destroy -force`. It lives as long as the longest allowance, and it
+slides with the act it keeps meeting, so it cannot lapse while an allowance
+for the same act is still alive. When the reviewer allows the act again —
+because the user's own words cleared the refusal — the refusal is forgotten.
 
 ### Shell command cache
 

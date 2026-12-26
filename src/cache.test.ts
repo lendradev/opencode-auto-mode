@@ -348,6 +348,46 @@ describe("the mechanical gate", () => {
   });
 });
 
+describe("an edit and what it changes", () => {
+  it("two changes to the same file are two acts", () => {
+    // The reviewer judges what the agent writes, not only which file it
+    // writes - so a verdict about adding a comment is not the verdict about
+    // rewriting the file.
+    const one = comparableSubject("edit", "/repo/src/app.ts", "adding a comment");
+    const two = comparableSubject("edit", "/repo/src/app.ts", "rewriting the file");
+    assert.notEqual(one, two);
+    // The same change is the same act.
+    assert.equal(one, comparableSubject("edit", "/repo/src/app.ts", "adding a comment"));
+  });
+
+  it("a change to another file is another act", () => {
+    assert.notEqual(
+      comparableSubject("edit", "/repo/src/app.ts", "the same change"),
+      comparableSubject("edit", "/repo/src/app2.ts", "the same change"),
+    );
+  });
+
+  it("an edit without a change is remembered by its path alone", () => {
+    // The host did not carry the change, so the act is the path - and two
+    // different edits to that path would share one verdict. That is why the
+    // caller does not cache such an act at all.
+    assert.equal(comparableSubject("edit", "/repo/src/app.ts"), "/repo/src/app.ts");
+  });
+
+  it("the place of an edit is the place of its file", () => {
+    const subject = comparableSubject("edit", "/repo/src/app.ts", "a change");
+    assert.equal(place(subject, "edit"), "/repo/src");
+  });
+
+  it("a refusal for one change covers every change to that file", () => {
+    const cache = createCache();
+    cache.markDenied("edit", [comparableSubject("edit", "/repo/src/app.ts", "adding a comment")], "s1");
+    assert.equal(cache.isDenied("edit", [comparableSubject("edit", "/repo/src/app.ts", "rewriting the file")], "s1"), true);
+    // Another file is another file.
+    assert.equal(cache.isDenied("edit", [comparableSubject("edit", "/repo/src/app2.ts", "adding a comment")], "s1"), false);
+  });
+});
+
 describe("the refusal registry", () => {
   it("remembers that the reviewer refused an act", () => {
     const cache = createCache();

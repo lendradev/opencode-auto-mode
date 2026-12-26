@@ -222,7 +222,7 @@ export function fileSubject(text: string): string {
  * parent, it is the thing itself. So a bare subject is taken as it stands.
  */
 export function place(subject: string, kind?: CacheKind): string {
-  const folded = fileSubject(subject);
+  const folded = fileSubject(stripChangeDigest(subject));
   if (folded.endsWith("/*")) return folded.slice(0, -2);
   if (kind === "external_directory") return folded;
   const slash = folded.lastIndexOf("/");
@@ -313,10 +313,21 @@ export function urlDirectory(url: string): string {
  * path loses its duplicate separators, and a command keeps its words. The
  * cache compares subjects, so both sides of a comparison have to be in this
  * form - otherwise a URL is compared against a URL that looks nothing like it.
+ *
+ * **An edit is remembered by its content too.** A path names the file, and
+ * the file is the same file whatever is written in it - but what the agent
+ * writes is what the reviewer judges, so an edit is remembered by the path
+ * *and* the change. Without that, a verdict about adding a comment would be
+ * served for an edit that rewrites the file.
  */
-export function comparableSubject(kind: CacheKind, resource: string): string {
+export function comparableSubject(kind: CacheKind, resource: string, content?: string): string {
   if (kind === "webfetch") return normalizeUrl(resource);
   if (kind === "shell") return subjectOf(resource);
+  if (kind === "edit" && content !== undefined) {
+    // **The content is a digest, not the text.** The key only has to tell
+    // two edits apart, and the text itself would make the key long.
+    return `${fileSubject(resource)}#${createHash("sha256").update(content).digest("hex").slice(0, 32)}`;
+  }
   return fileSubject(resource);
 }
 
@@ -330,8 +341,23 @@ export function comparableSubject(kind: CacheKind, resource: string): string {
  */
 function deniedSubject(kind: CacheKind, subject: string): string {
   const folded = comparableSubject(kind, subject);
-  if (kind !== "external_directory") return folded;
-  return folded.replace(/\/\*$/, "");
+  if (kind === "external_directory") return folded.replace(/\/\*$/, "");
+  if (kind === "edit") return stripChangeDigest(folded);
+  return folded;
+}
+
+/**
+ * The path of a subject, without the digest of its change.
+ *
+ * **An edit is remembered by its path and its change, but the path is what
+ * a place is read from.** A refusal and a candidate both compare places, and
+ * a place is a directory - so the digest of the change is taken off first.
+ */
+export function stripChangeDigest(subject: string): string {
+  const hash = subject.lastIndexOf("#");
+  if (hash === -1) return subject;
+  const tail = subject.slice(hash + 1);
+  return /^[0-9a-f]{32}$/.test(tail) ? subject.slice(0, hash) : subject;
 }
 
 /**

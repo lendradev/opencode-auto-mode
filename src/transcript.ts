@@ -2,6 +2,9 @@ const MAX_TURNS = 36;
 const MAX_ENTRY_CHARS = 500;
 const MAX_TRANSCRIPT_CHARS = 6000;
 
+import { createHash } from "node:crypto";
+import { commandTargets } from "./cache.js";
+
 interface ToolEntry {
   name: string;
   input: unknown;
@@ -209,21 +212,92 @@ export function verdictContext(messages: unknown[]): string {
 /**
  * The context a verdict about a command is remembered under.
  *
- * **A command runs what the agent wrote, so the last call is carried.** The
+ * **A command runs what the agent wrote, and that is in the transcript.** The
  * reviewer's prompt says to evaluate the payload when the agent wrote a file
- * and now runs it - so a payload that was rewritten between the two is a
- * change to what the reviewer would decide. The call is carried as its
- * name and its input, so a rewritten payload changes the context and the
- * command is judged again.
+ * and now runs it - so a payload that was rewritten since the last verdict is
+ * a change to what the reviewer would decide.
  *
- * **Only a command needs this.** A file act's own target is its payload, so
- * the act itself carries what the reviewer would look at. Carrying the last
- * call for every act would change the context on every step of a task and
- * the cache would answer nothing.
+ * **Only the payload the command actually reaches is carried.** The command
+ * names its own files, so a write to another file is not evidence about this
+ * command - and carrying it would change the context on every step of a task
+ * and the cache would answer nothing. So the digest is taken of the last
+ * write to a file this command names, and of nothing else.
+ *
+ * **A digest, not the text.** The payload only has to tell two writes apart,
+ * and the write itself is long.
+ *
+ * **So a rewritten payload is judged again.** The command `bash deploy.sh`
+ * keeps its verdict while `deploy.sh` is what it was - and loses it the
+ * moment the agent rewrites that file with something else.
  */
-export function shellVerdictContext(messages: unknown[]): string {
-  const turns = collectTurns(messages);
-  const calls = turns.filter((turn) => turn.role === "tool");
-  const last = calls.at(-1)?.text ?? "";
-  return `${verdictContext(messages)}\n--\n${last}`;
+export function shellVerdictContext(messages: unknown[], command: string): string {
+  const base = verdictContext(messages);
+  const payload = payloadDigest(messages, command);
+  return payload ? `${base}\n--\n${payload}` : base;
+}
+
+/**
+ * The digest of the last write to a file the command names.
+ *
+ * **The file is matched by the name the command uses.** The agent writes
+ * `src/deploy.sh` and runs `bash src/deploy.sh`, and the two names are the
+ * same file - so the name the command carries is what the write is looked up
+ * by.
+ *
+ * **A command that names no file has no payload.** `bun test` reads the
+ * working tree, and the whole working tree is not a payload - so a command
+ * without a file in it is judged on the transcript alone.
+ */
+function payloadDigest(messages: unknown[], command: string): string {
+  const targets = new Set(commandTargets(command));
+  if (targets.size === 0) return "";
+  const writes = writesTo(messages);
+  let digest = "";
+  for (const write of writes) {
+    if (!targets.has(write.name) && !targets.has(basename(write.name))) continue;
+    digest = write.digest;
+  }
+  return digest;
+}
+
+/**
+ * The writes the agent made, newest last.
+ *
+ * **A write is a file and what was put in it.** The host carries the write's
+ * input, so the content is read from there - and the content is what the
+ * reviewer would judge.
+ */
+function writesTo(messages: unknown[]): { name: string; digest: string }[] {
+  const writes: { name: string; digest: string }[] = [];
+  for (const message of messages) {
+    const record = asRecord(message);
+    if (record?.["type"] !== "assistant") continue;
+    const content = record["content"];
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      const entry = asRecord(part);
+      if (entry?.["type"] !== "tool") continue;
+      const name = entry["name"];
+      if (typeof name !== "string") continue;
+      if (name !== "write" && name !== "edit" && name !== "patch") continue;
+      const input = asRecord(asRecord(entry["state"])?.["input"]);
+      if (!input) continue;
+      const path = input["path"] ?? input["filePath"];
+      if (typeof path !== "string" || !path) continue;
+      // **What was written is the content.** An edit carries the new text and
+      // the old text, and the new text is what lands in the file.
+      const body = input["content"] ?? input["newString"] ?? input["patchText"] ?? input["patch"] ?? "";
+      const raw = typeof body === "string" ? body : JSON.stringify(body);
+      writes.push({ name: path, digest: createHash("sha256").update(raw).digest("hex").slice(0, 32) });
+    }
+  }
+  return writes;
+}
+
+/**
+ * The last part of a path.
+ */
+function basename(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/");
+  return parts[parts.length - 1] ?? path;
 }
