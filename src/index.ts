@@ -406,7 +406,10 @@ async function evaluate(
         event.message = `auto-approved (semantic cache): ${matched.reason}`;
         deps.cache.hit(subjects, event.sessionID, matched);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "semantic", action: kind });
-        record("allow", true, { semantic: true });
+        // **A semantic hit is not a mechanical hit.** The two counters say
+        // which tier answered, and counting the same act in both would make
+        // the numbers say something that never happened.
+        record("allow", false, { semantic: true });
         return;
       }
     }
@@ -602,8 +605,12 @@ async function semanticMatch(
   const prompt = buildMatchPrompt(match, entries);
   let text: string | undefined;
   try {
+    // **The call is aborted, not just abandoned.** A promise that is given
+    // up on keeps the request running on the server, and the next act
+    // would wait behind it - so the caller gets a signal it can pass on,
+    // and the request stops.
     const answer = await withTimeout(
-      ctx.generate.text({ prompt, model: deps.cachingModel ?? null }),
+      ctx.generate.text({ prompt, model: deps.cachingModel ?? null }, { signal: matchSignal() }),
       MATCH_TIMEOUT_MS,
     );
     text = answer.text;
@@ -649,7 +656,10 @@ interface ProgramCall {
 
 interface PluginContext {
   generate: {
-    text(input: { prompt: string; model?: ReviewerModel | null }): Promise<{ text: string }>;
+    text(
+      input: { prompt: string; model?: ReviewerModel | null },
+      options?: { signal?: AbortSignal },
+    ): Promise<{ text: string }>;
   };
   session: {
     get(input: { sessionID: string }): Promise<{ location?: { directory?: string } }>;
@@ -663,6 +673,21 @@ interface PluginContext {
       metadata?: Record<string, unknown>;
     }): Promise<void>;
   };
+}
+
+/**
+ * The signal that stops the cacher's request.
+ *
+ * **The call is stopped, not just given up on.** The tier's budget is five
+ * seconds; a request that keeps running past it is still occupying the
+ * model on the server, and the next act would queue behind it - so the
+ * request carries a signal, and the signal is raised when the budget is
+ * spent.
+ */
+function matchSignal(): AbortSignal {
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), MATCH_TIMEOUT_MS).unref?.();
+  return controller.signal;
 }
 
 async function projectDirFor(

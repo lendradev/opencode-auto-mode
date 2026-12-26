@@ -129,6 +129,38 @@ describe("match prompt", () => {
     const prompt = buildMatchPrompt({ action: "edit", subject: "docs/a.md", request: "r" }, many);
     assert.match(prompt, /When you are unsure, answer NONE\.$/);
   });
+
+  it("tells the model what the same act means, per kind", () => {
+    // The model is not left to compare two paths on its own. A directory
+    // inside a directory is the same act; two files are not - and without
+    // the rule the model answers NONE for everything, which is the same as
+    // not having the tier at all.
+    const dir = buildMatchPrompt(
+      { action: "external_directory", subject: "/proj/sub", request: "r" },
+      [candidate({ command: "/proj/*" })],
+    );
+    assert.match(dir, /COVERS the act's directory/);
+    const file = buildMatchPrompt(
+      { action: "edit", subject: "docs/a.md", request: "r" },
+      [candidate({ command: "docs/a.md" })],
+    );
+    assert.match(file, /only when it is the SAME file/);
+    const page = buildMatchPrompt(
+      { action: "webfetch", subject: "https://d.example.com/g/p2", request: "r" },
+      [candidate({ command: "https://d.example.com/g/p1" })],
+    );
+    assert.match(page, /SAME site and in the SAME directory/);
+  });
+
+  it("tells the model the request does not decide anything", () => {
+    // The request is the same for every candidate, so a model that compares
+    // it has nothing to compare and guesses.
+    const prompt = buildMatchPrompt(
+      { action: "external_directory", subject: "/proj/sub", request: "r" },
+      [candidate({ command: "/proj/*" })],
+    );
+    assert.match(prompt, /it does not decide anything/);
+  });
 });
 
 describe("parseMatch", () => {

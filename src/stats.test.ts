@@ -54,6 +54,17 @@ describe("stats", () => {
     assert.equal(counters.tier3, 1);
   });
 
+  it("a semantic decision is counted apart from a cached one", () => {
+    // The two tiers cost different things - one is free, the other is a
+    // model call - so the same act is never counted in both.
+    const stats = new Stats();
+    stats.record("s4", 3, "allow", false, { semantic: true });
+    const counters = stats.read("s4");
+    assert.equal(counters.semantic, 1);
+    assert.equal(counters.cached, 0);
+    assert.equal(counters.allowed, 1);
+  });
+
   it("sessions do not share counters", () => {
     const stats = new Stats();
     stats.record("a", 1, "allow");

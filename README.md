@@ -494,8 +494,13 @@ stats: {"sessionID":"ses_...","tier":3,"effect":"allow","tier1":4,"tier2":0,"tie
   any of them.
 - **`skipped`** — the plugin left it alone: the host's own rules already
   said deny, or `review: "prompts"` did not cover it.
-- **`cached`** — answered from the cache instead of from the model. See
-  [Shell command cache](#shell-command-cache).
+- **`cached`** — answered from the cache without a model call: the same act
+  again under the same request. See [Shell command cache](#shell-command-cache).
+- **`semantic`** — answered from the cache by the model: the act was close
+  enough to an approved one that a model said which one it was. See
+  [Two cache tiers](#two-cache-tiers). It is counted apart from `cached`,
+  because the two tiers cost different things — one is free, the other is a
+  model call.
 - **`programs`** — Code Mode programs reviewed as one action. See
   [Code Mode programs](#code-mode-programs).
 - **`inherited`** — calls inside a reviewed program, allowed on the
