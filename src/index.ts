@@ -276,15 +276,17 @@ async function evaluate(
 
   // **The second tier: a model that says whether two acts are the same.** The
   // mechanical tier has already decided which acts may be compared - the
-  // same verb, the same host, the same directory - so the model only picks
-  // the one candidate that is the same act. It cannot allow or deny: a wrong
-  // answer costs one review the reviewer answers on its own terms.
+  // same host, the same tree - so the model only picks the one candidate that
+  // is the same act. It cannot allow or deny: a wrong answer costs one
+  // review the reviewer answers on its own terms.
   //
-  // **A command is never asked.** A command's blast radius is what its
-  // arguments name, and two commands with the same verb can reach two
-  // different trees - so the model is not asked to compare them, and a
-  // command goes to the reviewer as it always did.
-  if (cacheable && deps.semantic && kind !== "shell") {
+  // **Only a directory and a URL are asked.** A command's blast radius is
+  // what its arguments name, and two commands with the same verb can reach
+  // two different trees - so a command goes to the reviewer as it always did.
+  // A file is only ever answered for itself, so a second file in the same
+  // tree has nothing to gain here and something to lose: the verdict about
+  // one file would be handed to another.
+  if (cacheable && deps.semantic && (kind === "external_directory" || kind === "webfetch")) {
     const candidates = deps.cache.candidates(kind, subject, event.sessionID, request, MAX_CANDIDATES);
     if (candidates.length > 0) {
       const matched = await semanticMatch(ctx, deps, event, kind, subject, request, candidates, log);

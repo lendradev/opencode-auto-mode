@@ -514,10 +514,11 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // **A refused act is never answered from the cache.** The reviewer
         // refused it once, so it goes back to the reviewer.
         if (this.isDenied(kind, entry.command, sessionID)) continue;
-        // **A file is its own identity.** `plan.md` and `plan2.md` are alike
-        // in their characters and different files on disk, so a file only
-        // ever answers for itself - the near match is for commands, whose
-        // identity is what they do rather than what they are named.
+        // **A path is its own identity.** `plan.md` and `plan2.md` are alike
+        // in their characters and different files on disk, and `/docs/*` and
+        // `/docs2/*` are alike in their characters and different trees - so a
+        // path only ever answers for itself. The near match is for commands,
+        // whose identity is what they do rather than what they are named.
         if (isFileKind(kind)) {
           if (entry.command !== subject) continue;
           if (similarity(entry.context, context) < bar) continue;

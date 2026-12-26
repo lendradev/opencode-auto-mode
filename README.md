@@ -242,6 +242,13 @@ approved?
 - **A command is never asked.** A command's blast radius is what its
   arguments name, and two commands with the same verb can reach two different
   trees — so a command goes to the reviewer exactly as it always did.
+- **A file is never asked either.** A file answers only for itself, so a
+  second file in the same tree has nothing to gain here and something to
+  lose: the verdict about one file would be handed to another. Only a
+  directory act and a URL act are asked.
+- **A path is answered only for itself.** `/docs/*` and `/docs2/*` are alike
+  in their characters and different trees, so the mechanical tier does not
+  near-match a path either — the directory tier is what covers the tree.
 - **The call is bounded.** The prompt is capped at 8000 characters, the
   candidate list at 8, and the call at 4 seconds. A timeout, a failure, or
   an answer that names no candidate is a miss, and the act goes to the
@@ -269,8 +276,10 @@ two different acts.
 
 **A file answers only for itself.** A file's name is its identity on disk, so
 `plan.md` and `plan2.md` never share a verdict even when they sit in one
-directory. A directory act is matched by the tree it opens, so an approval to
-open `docs/*` covers the files inside it and nothing else.
+directory. A path is answered for itself too: `/docs/*` and `/docs2/*` are
+alike in their characters and different trees. A directory act is matched by
+the tree it opens, so an approval to open `docs/*` covers the files inside it
+and nothing else.
 
 **A URL is remembered by the page it names.** The host, the path and the
 query's values decide which page it is; a trailing slash and the order of the
