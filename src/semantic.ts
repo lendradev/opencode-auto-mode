@@ -60,6 +60,24 @@ function subjectLine(text: string): string {
 }
 
 /**
+ * Whether a subject may be put in front of the model.
+ *
+ * **A subject that names the answer, or a section, is not put in front of
+ * the model.** The subject is the path the agent chose, so it is the agent's
+ * own text - and text that reads as the answer format or as a heading of
+ * the prompt is text that would be read as such. Such an act goes to the
+ * reviewer, which is the one that decides.
+ */
+export function safeForModel(text: string): boolean {
+  const upper = text.toUpperCase();
+  if (upper.includes("MATCH")) return false;
+  if (upper.includes("NONE")) return false;
+  if (text.includes("===")) return false;
+  if (text.includes("###")) return false;
+  return true;
+}
+
+/**
  * The prompt the model reads.
  *
  * **The question is one question.** The act is described, the candidates are

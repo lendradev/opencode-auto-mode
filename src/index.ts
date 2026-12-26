@@ -4,9 +4,9 @@ import { blockedProgramCommand, classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
-import { extractTranscript, requestContext } from "./transcript.js";
+import { extractTranscript, requestContext, verdictContext } from "./transcript.js";
 import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
-import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, shownCandidates } from "./semantic.js";
+import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, safeForModel, shownCandidates } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
@@ -163,9 +163,16 @@ async function evaluate(
   // remembered by the command, a URL by the page, a file by the path, and a
   // directory by the directory it opens - so two acts share a verdict only
   // when they reach the same subject.
+  //
+  // **An act is remembered by everything it reaches.** The host sends one act
+  // with many resources - a patch across three files is one act, and a shell
+  // chain is one act - and the reviewer sees all of them. So the subject is
+  // all of them, and a verdict about one file is never the verdict about a
+  // patch that also touches another.
   const kind = cacheKindOf(event.action);
-  const cacheable = kind !== undefined && typeof event.resources[0] === "string";
-  const subject = cacheable ? subjectFor(kind, event.resources[0] as string) : "";
+  const subjects = cacheableSubjects(event.action, event.resources);
+  const cacheable = kind !== undefined && subjects.length > 0;
+  const subject = cacheable ? subjects.join(" | ") : "";
 
   // **The subject is in the log.** The subject is what an act is remembered
   // under, so without it the log says how often an act was reviewed and not
@@ -231,19 +238,23 @@ async function evaluate(
     }
   }
 
-  const request = messages ? requestContext(messages) : "";
+  // **The context a verdict is remembered under.** It carries what the user
+  // asked and what the agent last proposed - the two things the reviewer
+  // reads that decide whether the act was authorized. A change to either is
+  // a change to what the reviewer would decide, so the act is judged again.
+  const context = messages ? verdictContext(messages) : "";
   const key = cacheable
     ? cacheKey({
         kind,
         command: subject,
         sessionID: event.sessionID,
-        context: request,
+        context,
         model: deps.reviewerModel ? `${deps.reviewerModel.providerID}/${deps.reviewerModel.id}` : "",
       })
     : "";
 
   if (cacheable) {
-    const command = event.resources[0] as string;
+    const command = event.resources.join(" | ");
     // **A refused act is never answered from the cache.** The reviewer
     // refused this act once, so it goes back to the reviewer - which judges
     // it again, and judges the user's words that may have cleared it.
@@ -266,7 +277,13 @@ async function evaluate(
       // **A command written almost the same way.** The match is mechanical,
       // and only an allowance is ever carried over - a denial that the user
       // has since cleared in words must be judged again.
-      const similar = deps.cache.findSimilar(kind, command, request, event.sessionID);
+      //
+      // **Only an act that reaches one thing is near-matched.** A patch
+      // across three files has no single subject to compare, and matching it
+      // by its first file would hand one file's verdict to a patch that
+      // touches another.
+      const single = subjects.length === 1 ? subjects[0] : undefined;
+      const similar = single === undefined ? undefined : deps.cache.findSimilar(kind, single, context, event.sessionID);
       if (similar) {
         event.effect = "allow";
         event.message = `auto-approved (cached): ${similar.reason}`;
@@ -290,14 +307,24 @@ async function evaluate(
   // A file is only ever answered for itself, so a second file in the same
   // tree has nothing to gain here and something to lose: the verdict about
   // one file would be handed to another.
-  if (cacheable && deps.semantic && (kind === "external_directory" || kind === "webfetch")) {
-    const candidates = deps.cache.candidates(kind, subject, event.sessionID, request, MAX_CANDIDATES);
+  //
+  // **Only an act that reaches one thing is asked**, for the same reason it
+  // is not near-matched: an act with many resources has no single subject
+  // the model could compare.
+  const single = subjects.length === 1 ? subjects[0] : undefined;
+  // **A subject that names the answer never reaches the model.** The subject
+  // is the path the agent chose, so it is the agent's own text - and text
+  // that reads as the answer format is text the model would read as an
+  // answer. Such an act goes to the reviewer, which is the one that decides.
+  const askable = single !== undefined && safeForModel(single) && safeForModel(event.resources[0] as string);
+  if (cacheable && deps.semantic && askable && (kind === "external_directory" || kind === "webfetch")) {
+    const candidates = deps.cache.candidates(kind, single as string, event.sessionID, context, MAX_CANDIDATES);
     if (candidates.length > 0) {
-      const matched = await semanticMatch(ctx, deps, event, kind, subject, request, candidates, log);
+      const matched = await semanticMatch(ctx, deps, event, kind, single as string, context, candidates, log);
       if (matched) {
         event.effect = "allow";
         event.message = `auto-approved (semantic cache): ${matched.reason}`;
-        deps.cache.hit(event.resources[0] as string, event.sessionID, matched);
+        deps.cache.hit(event.resources.join(" | "), event.sessionID, matched);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "semantic", action: kind });
         record("allow", true, { semantic: true });
         return;
@@ -320,7 +347,8 @@ async function evaluate(
     deps.cache.set(key, {
       kind,
       command: subject,
-      context: request,
+      subjects: [...subjects],
+      context,
       sessionID: event.sessionID,
       reason: event.message ?? "auto-approved",
       expiresAt: 0,
@@ -381,6 +409,26 @@ function cacheKindOf(action: string): CacheKind | undefined {
  */
 function subjectFor(kind: CacheKind, resource: string): string {
   return comparableSubject(kind, resource);
+}
+
+/**
+ * The subjects an act reaches, in the order the host named them.
+ *
+ * **Every resource is a subject.** The host sends one act with many
+ * resources - a patch across three files, a shell chain, a copy between two
+ * machines - and the reviewer judges all of them together. So all of them
+ * are the act, and the order is kept so two acts with the same resources in
+ * a different order are still two acts.
+ */
+function cacheableSubjects(action: string, resources: readonly string[]): string[] {
+  const kind = cacheKindOf(action);
+  if (kind === undefined) return [];
+  const subjects: string[] = [];
+  for (const resource of resources) {
+    if (typeof resource !== "string" || !resource) continue;
+    subjects.push(subjectFor(kind, resource));
+  }
+  return subjects;
 }
 
 /**

@@ -173,3 +173,28 @@ export function requestContext(messages: unknown[]): string {
   const users = turns.filter((turn) => turn.role === "user");
   return users.at(-1)?.text.trim() ?? "";
 }
+
+/**
+ * The context a verdict is remembered under: what the user asked, and what
+ * the agent last proposed.
+ *
+ * **The reviewer reads the whole transcript, so the cache has to see what
+ * the transcript changed.** The reviewer is told to read the agent's own
+ * prose as the proposal a bare "yes" answers - so a proposal that changes
+ * what the agent is about to do changes what the reviewer would decide.
+ * The user's newest message alone would not see that, and a verdict made
+ * under the older proposal would be served under the newer one.
+ *
+ * **The agent's last words, not all of them.** The prose grows with every
+ * turn, and a context built from the whole of it would change on every
+ * step - so only the newest proposal is carried. A turn that changes the
+ * proposal changes the context; a turn that only reports progress does not.
+ */
+export function verdictContext(messages: unknown[]): string {
+  const turns = collectTurns(messages);
+  const users = turns.filter((turn) => turn.role === "user");
+  const request = users.at(-1)?.text.trim() ?? "";
+  const proposals = turns.filter((turn) => turn.role === "assistant");
+  const proposal = proposals.at(-1)?.text.trim() ?? "";
+  return `${request}\n--\n${proposal}`;
+}

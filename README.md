@@ -218,27 +218,46 @@ The cache has two tiers, and the reviewer stands behind both.
 
 **The mechanical tier** is exact. An act is remembered by what it reaches —
 the command it runs, the page it fetches, the path it changes, the directory
-it opens — under the request it was made for, in the session it was made in.
-The same act under the same request is answered without a model call. A
+it opens — under the context it was made in, in the session it was made in.
+The same act under the same context is answered without a model call. A
 command is also answered by a near match: the characters have to be alike
 **and** the verbs have to be the same, so `cat .env.local` never answers for
 `mv .env.local .env.cache`. A file is only ever answered for itself, because
 `plan.md` and `plan2.md` are alike in their characters and different files on
 disk.
 
+**An act that reaches more than one thing is never matched by any of it.**
+The host sends one act with many resources — a patch across three files, a
+shell chain, a copy between two machines — and the reviewer judges all of
+them together. So the act is remembered by all of them, and it is never
+near-matched, never offered to the model, and never answered by a verdict
+that was made about one of its parts.
+
+**The context is what the reviewer reads.** The cache remembers a verdict
+under the user's newest message **and** the agent's last proposal — the two
+things that decide whether the act was authorized. A proposal that changes
+what the agent is about to do changes what the reviewer would decide, so the
+act is judged again.
+
 **The semantic tier** (opt-in, `"semanticCache": true`) is a model call that
 answers one question: is this act the same act as one of the ones already
 approved?
 
 - **The mechanical gate decides what may be compared.** A candidate must be
-  of the same kind, in the same session, judged under the same request, and
-  reaching the same place — the same site for a URL, the same tree for a
-  file. Only what passes the gate is put in front of the model, and the model
-  never widens that list.
+  of the same kind, in the same session, judged under the same context, and
+  its place must **cover** the act's place — the same way the host's own
+  wildcard reads, where `/proj/*` covers `/proj/docs/*` and not the other
+  way round. An approval to open `docs/` is never handed to an act that asks
+  for the whole project. Only what passes the gate is put in front of the
+  model, and the model never widens that list.
 - **The model never decides anything.** It cannot allow and cannot deny: it
   picks a candidate, and the verdict the reviewer already gave that candidate
   is what the act runs on. A wrong answer costs one review the reviewer
   answers on its own terms.
+- **A subject that names the answer never reaches the model.** The subject is
+  the path the agent chose, so it is the agent's own text — and text that
+  reads as the answer format (`MATCH`, `NONE`) or as a heading of the prompt
+  is text the model would read as such. Such an act goes to the reviewer.
 - **A command is never asked.** A command's blast radius is what its
   arguments name, and two commands with the same verb can reach two different
   trees — so a command goes to the reviewer exactly as it always did.
@@ -256,8 +275,11 @@ approved?
 
 **A refusal is remembered as a fact, not as an answer.** It is never served,
 but it stops the act from being served by an allowance made for something
-else. When the reviewer allows the act again — because the user's own words
-cleared the refusal — the refusal is forgotten.
+else. It covers the acts that are the same act — a refusal for
+`terraform destroy --force` covers `terraform destroy -force` — and it lives
+as long as the longest allowance, so it cannot lapse while an allowance for
+the same act is still alive. When the reviewer allows the act again — because
+the user's own words cleared the refusal — the refusal is forgotten.
 
 ### Shell command cache
 
@@ -270,10 +292,6 @@ dangerous", and the reviewer's own rules say the user's own words can clear
 a soft block — so a denial kept in the cache would outlive the consent that
 clears it. A denial is always judged again.
 
-**Only shell commands and URLs are cached.** A read or a write is judged by
-its target, not by the shape of the command, so two similar-looking reads are
-two different acts.
-
 **A file answers only for itself.** A file's name is its identity on disk, so
 `plan.md` and `plan2.md` never share a verdict even when they sit in one
 directory. A path is answered for itself too: `/docs/*` and `/docs2/*` are
@@ -281,15 +299,16 @@ alike in their characters and different trees. A directory act is matched by
 the tree it opens, so an approval to open `docs/*` covers the files inside it
 and nothing else.
 
-**A URL is remembered by the page it names.** The host, the path and the
-query's values decide which page it is; a trailing slash and the order of the
+**A URL is remembered by the page it names.** The scheme, the host, the path
+and the query's values decide which page it is; a trailing slash and the order of the
 query parameters do not. `https://example.com/pricing` and
 `https://example.com/pricing/` are one page, so the second fetch of it costs
 no review.
 
-**The entry is scoped to the request.** A verdict is matched against the
-user's newest message, the session it was made in, and the model that made
-it. A command judged under one request does not answer another.
+**The entry is scoped to the context.** A verdict is matched against the
+context it was made under — the user's newest message and the agent's last
+proposal — the session it was made in, and the model that made it. A command
+judged under one context does not answer another.
 
 **The lifetime grows with popularity.** A command the agent runs again and
 again is a command this task keeps needing, so its entry lives longer — one

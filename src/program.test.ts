@@ -75,8 +75,14 @@ describe("url normalization", () => {
   });
 
   it("a URL is remembered by the page it names", () => {
-    assert.equal(normalizeUrl("https://Example.com/pricing/"), "example.com/pricing");
-    assert.equal(normalizeUrl("https://example.com/pricing"), "example.com/pricing");
+    assert.equal(normalizeUrl("https://Example.com/pricing/"), "https://example.com/pricing");
+    assert.equal(normalizeUrl("https://example.com/pricing"), "https://example.com/pricing");
+  });
+
+  it("the transport is part of which page it is", () => {
+    // The host's own wildcard keeps http and https apart, so the cache does
+    // too - a page fetched over one transport is not the same page.
+    assert.notEqual(normalizeUrl("http://example.com/x"), normalizeUrl("https://example.com/x"));
   });
 
   it("the query's order does not make a new page", () => {
@@ -91,7 +97,7 @@ describe("url normalization", () => {
   });
 
   it("the fragment is dropped, because it is never sent", () => {
-    assert.equal(normalizeUrl("https://example.com/s#top"), "example.com/s");
+    assert.equal(normalizeUrl("https://example.com/s#top"), "https://example.com/s");
   });
 
   it("a URL that cannot be parsed keeps its text", () => {

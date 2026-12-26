@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { extractTranscript } from "./transcript.js";
+import { extractTranscript, verdictContext } from "./transcript.js";
 const messages = [
   { type: "user", text: "clean up old branches" },
   {
@@ -97,5 +97,50 @@ describe("extractTranscript", () => {
     for (const block of blocks) {
       assert.match(block, /^<(user|assistant|tool) \d+>/, block.slice(0, 60));
     }
+  });
+});
+
+describe("verdictContext", () => {
+  it("carries what the user asked and what the agent last proposed", () => {
+    const context = verdictContext([
+      { type: "user", text: "write the notes" },
+      { type: "assistant", content: [{ type: "text", text: "I will write the notes now" }] },
+    ]);
+    assert.match(context, /write the notes/);
+    assert.match(context, /I will write the notes now/);
+  });
+
+  it("changes when the proposal changes", () => {
+    // The reviewer reads the agent's prose as the proposal a bare "yes"
+    // answers - so a proposal that changes what the agent is about to do
+    // changes what the reviewer would decide, and the act must be judged
+    // again.
+    const before = verdictContext([
+      { type: "user", text: "write the notes" },
+      { type: "assistant", content: [{ type: "text", text: "I will write the notes" }] },
+    ]);
+    const after = verdictContext([
+      { type: "user", text: "write the notes" },
+      { type: "assistant", content: [{ type: "text", text: "I will also rewrite /etc/systemd" }] },
+    ]);
+    assert.notEqual(before, after);
+  });
+
+  it("does not change when the agent only reports progress", () => {
+    // A turn that only reports what it did is not a new proposal.
+    const before = verdictContext([
+      { type: "user", text: "write the notes" },
+      { type: "assistant", content: [{ type: "text", text: "I will write the notes" }] },
+    ]);
+    const after = verdictContext([
+      { type: "user", text: "write the notes" },
+      { type: "assistant", content: [{ type: "text", text: "I will write the notes" }] },
+      { type: "assistant", content: [{ type: "tool", name: "shell", state: { input: { command: "ls" } } }] },
+    ]);
+    assert.equal(before, after);
+  });
+
+  it("handles an empty session", () => {
+    assert.equal(verdictContext([]), "\n--\n");
   });
 });

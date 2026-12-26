@@ -196,9 +196,22 @@ describe("subjects", () => {
   });
 
   it("a subject is compared in the form it is remembered in", () => {
-    assert.equal(comparableSubject("webfetch", "https://example.com/a/"), "example.com/a");
+    assert.equal(comparableSubject("webfetch", "https://example.com/a/"), "https://example.com/a");
     assert.equal(comparableSubject("edit", "/a//b/c.md"), "/a/b/c.md");
     assert.equal(comparableSubject("shell", "  LS  -la "), "ls -la");
+  });
+
+  it("a page fetched over one transport is not the same page", () => {
+    // The host's own wildcard keeps http and https apart, so the cache does
+    // too.
+    assert.notEqual(
+      comparableSubject("webfetch", "https://example.com/x"),
+      comparableSubject("webfetch", "http://example.com/x"),
+    );
+  });
+
+  it("two pages of one site are two pages when the query differs", () => {
+    assert.notEqual(urlDirectory("example.com/docs/a?page=1"), urlDirectory("example.com/docs/a?page=2"));
   });
 
   it("a file answers only for itself", () => {
@@ -282,9 +295,29 @@ describe("the mechanical gate", () => {
   it("keeps the candidate list short", () => {
     const cache = createCache();
     for (let index = 0; index < 20; index++) {
-      cache.set(`k${index}`, entry({ command: `/docs/${index}.md` }));
+      cache.set(`k${index}`, entry({ command: `/docs/*` }));
     }
-    assert.equal(cache.candidates("external_directory", "/docs/x.md", "s1", "write the plan", 3).length, 3);
+    assert.equal(cache.candidates("external_directory", "/docs/plan.md", "s1", "write the plan", 3).length, 3);
+  });
+
+  it("a candidate that is narrower than the act never serves it", () => {
+    const cache = createCache();
+    // The reviewer approved `docs/` and not the whole project.
+    cache.set("k1", entry({ command: "/proj/docs/*" }));
+    // The act now asks for the whole project - the narrower approval does
+    // not cover it, the same way the host's own wildcard reads.
+    assert.equal(cache.candidates("external_directory", "/proj/*", "s1", "write the plan").length, 0);
+    // The act now asks for something inside what was approved.
+    assert.equal(cache.candidates("external_directory", "/proj/docs/plan.md", "s1", "write the plan").length, 1);
+  });
+
+  it("a bare directory act is the directory itself", () => {
+    const cache = createCache();
+    // The host writes a bare path when it cannot tell a file from a
+    // directory - so the path names the directory, not a file inside it.
+    cache.set("k1", entry({ command: "/proj/docs" }));
+    assert.equal(cache.candidates("external_directory", "/proj/docs/plan.md", "s1", "write the plan").length, 1);
+    assert.equal(cache.candidates("external_directory", "/proj/secrets/plan.md", "s1", "write the plan").length, 0);
   });
 });
 
@@ -348,5 +381,88 @@ describe("the refusal registry", () => {
     assert.equal(cache.isDenied("external_directory", "/docs/secrets/*", "s1"), true);
     // Another directory.
     assert.equal(cache.isDenied("external_directory", "/docs/public/*", "s1"), false);
+  });
+
+  it("a refusal covers the same act written another way", () => {
+    const cache = createCache();
+    cache.markDenied("shell", "terraform destroy --force", "s1");
+    // The same command, one flag spelled differently. Without this the
+    // refused command comes back one spelling later and is served.
+    assert.equal(cache.isDenied("shell", "terraform destroy -force", "s1"), true);
+  });
+
+  it("a refusal covers the acts it is alike to, but not the ones it is not", () => {
+    const cache = createCache();
+    cache.markDenied("shell", "terraform destroy --force", "s1");
+    // A different verb is a different act.
+    assert.equal(cache.isDenied("shell", "terraform apply --force", "s1"), false);
+    // A different command entirely.
+    assert.equal(cache.isDenied("shell", "rm -rf /tmp/x", "s1"), false);
+  });
+
+  it("a refused act is never offered as a candidate, even a narrower one", () => {
+    const cache = createCache();
+    // The reviewer approved the whole project.
+    cache.set("k1", {
+      kind: "external_directory",
+      command: "/proj/*",
+      subjects: ["/proj/*"],
+      context: "write the plan",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    // The reviewer refused this one.
+    cache.markDenied("external_directory", "/proj/secrets/*", "s1");
+    // So the refused act gets no candidate at all - the parent approval
+    // does not reach it.
+    assert.equal(cache.candidates("external_directory", "/proj/secrets/*", "s1", "write the plan").length, 0);
+  });
+});
+
+describe("an act that reaches more than one thing", () => {
+  it("is never answered from the cache by its first subject alone", () => {
+    const cache = createCache();
+    // The reviewer allowed a patch that touched one file.
+    cache.set("k1", {
+      kind: "edit",
+      command: "src/safe.ts",
+      subjects: ["src/safe.ts"],
+      context: "ctx",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    // The act now touches that file and another one.
+    const key = cacheKey({ kind: "edit", command: "src/safe.ts | src/evil.ts", sessionID: "s1", context: "ctx" });
+    assert.equal(cache.get(key), undefined);
+  });
+
+  it("is never near-matched", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "shell",
+      command: "bun test",
+      subjects: ["bun test", "bun test --watch"],
+      context: "ctx",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    assert.equal(cache.findSimilar("shell", "bun test src", "ctx", "s1"), undefined);
+  });
+
+  it("is never offered as a candidate", () => {
+    const cache = createCache();
+    cache.set("k1", {
+      kind: "external_directory",
+      command: "/proj/*",
+      subjects: ["/proj/*", "/other/*"],
+      context: "ctx",
+      sessionID: "s1",
+      reason: "r",
+      expiresAt: 0,
+    });
+    assert.equal(cache.candidates("external_directory", "/proj/docs/*", "s1", "ctx").length, 0);
   });
 });

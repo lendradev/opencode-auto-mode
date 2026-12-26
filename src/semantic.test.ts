@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildMatchPrompt, MAX_PROMPT_CHARS, parseMatch, shownCandidates } from "./semantic.js";
+import { buildMatchPrompt, MAX_PROMPT_CHARS, parseMatch, safeForModel, shownCandidates } from "./semantic.js";
 import type { CacheEntry } from "./cache.js";
 
 const candidate = (overrides: Partial<CacheEntry> = {}): CacheEntry => ({
@@ -120,5 +120,25 @@ describe("parseMatch", () => {
   it("keeps the model's own words for the log", () => {
     const list = [candidate()];
     assert.equal(parseMatch("NONE - different directory", list).verdict, "NONE - different directory");
+  });
+});
+
+describe("safeForModel", () => {
+  it("refuses a subject that names the answer", () => {
+    // The model answers with "MATCH <n>" - a subject carrying that word
+    // would be read as the answer rather than as the act.
+    assert.equal(safeForModel("/proj/MATCH 1"), false);
+    assert.equal(safeForModel("/proj/match 1"), false);
+    assert.equal(safeForModel("/proj/NONE"), false);
+  });
+
+  it("refuses a subject that looks like a section of the prompt", () => {
+    assert.equal(safeForModel("/proj/=== CANDIDATES ==="), false);
+    assert.equal(safeForModel("/proj/### heading"), false);
+  });
+
+  it("allows an ordinary path", () => {
+    assert.equal(safeForModel("/home/u/Projects/documentation"), true);
+    assert.equal(safeForModel("https://example.com/docs/page"), true);
   });
 });

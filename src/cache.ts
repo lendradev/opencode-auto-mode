@@ -32,8 +32,18 @@ export function isFileKind(kind: CacheKind): kind is FileKind {
 export interface CacheEntry {
   /** What was judged: a shell command, a URL, or a path on disk. */
   kind: CacheKind;
-  /** The shell command as it was judged, the normalized URL, or the path. */
+  /**
+   * The subject as it was judged.
+   *
+   * **A subject may name more than one thing.** The host sends one act with
+   * many resources - a patch across three files, a shell chain, a copy
+   * between two machines - and the reviewer judges all of them together. So
+   * the entry holds all of them, and a verdict about one file is never the
+   * verdict about a patch that also touches another.
+   */
   command: string;
+  /** The subjects of the act, one per resource, in the order the host named them. */
+  subjects?: string[];
   /** The user's newest message, which is what the command was for. */
   context: string;
   /** The session the judgment was made in. */
@@ -200,31 +210,52 @@ export function fileSubject(text: string): string {
 /**
  * The place an act on a path reaches.
  *
- * **A glob names the directory it opens, a path names the directory it sits
- * in.** The host writes a directory act as `<dir>/*` and a file act as the
- * file itself, so both are reduced to the directory they touch - and an act
+ * **A directory act reaches the directory it names, a file act reaches the
+ * directory it sits in.** The host writes a directory act as `<dir>/*` and a
+ * file act as the file itself, so a directory act is reduced to the
+ * directory it opens and a file act to the directory it sits in - and an act
  * on `docs/a.md` and an act on `docs/*` then reach the same place.
+ *
+ * **A bare directory act is the directory itself.** The host writes a
+ * directory act bare when it cannot tell a file from a directory - a cold
+ * sandbox with an unknown target - and a bare path is not a file inside its
+ * parent, it is the thing itself. So a bare subject is taken as it stands.
  */
-export function place(subject: string): string {
+export function place(subject: string, kind?: CacheKind): string {
   const folded = fileSubject(subject);
   if (folded.endsWith("/*")) return folded.slice(0, -2);
+  if (kind === "external_directory") return folded;
   const slash = folded.lastIndexOf("/");
   if (slash <= 0) return folded;
   return folded.slice(0, slash);
 }
 
 /**
- * Whether two places are the same place, or one holds the other.
+ * Whether a place covers another place.
  *
- * **A directory holds the files in it.** An act that opens `docs/*` and an
- * act that writes `docs/a.md` reach the same tree, so they are worth putting
- * in front of the model - while an act on `secrets/*` and one on `docs/*`
- * are two different trees and never are.
+ * **A place covers what is inside it.** A tree covers the trees under it,
+ * and the host's own wildcard says the same: `/proj/*` covers
+ * `/proj/docs/*`, and not the other way round.
  *
- * **A path that walks out of itself is never the same place.** `docs/../..`
- * names somewhere else entirely, and a cache that treats it as the tree it
- * was written in would hand a verdict about one tree to another - so such a
- * path only ever matches itself, character for character.
+ * **A path that walks out of itself is never covered.** `docs/../..` names
+ * somewhere else entirely, and a cache that treated it as the tree it was
+ * written in would hand a verdict about one tree to another - so such a
+ * path only ever covers itself, character for character.
+ */
+export function covers(candidate: string, act: string): boolean {
+  if (candidate === act) return true;
+  if (candidate === "" || act === "") return false;
+  if (walksOut(candidate) || walksOut(act)) return false;
+  return act.startsWith(`${candidate}/`);
+}
+
+/**
+ * Whether two places are the same place.
+ *
+ * **Two places are the same when one holds the other.** The comparison is
+ * symmetric here because it is only used where both sides name a tree -
+ * but the gate that lets a verdict through uses `covers`, which is not
+ * symmetric.
  */
 export function samePlace(left: string, right: string): boolean {
   if (left === right) return true;
@@ -253,18 +284,26 @@ function walksOut(subject: string): boolean {
  * front of the model - but a page of the site and a download from it are not
  * the same kind of act.
  *
- * **A normalized URL has no scheme.** The cache remembers a URL by the page
- * it names, and that form carries no `https://` - so the host is read off the
- * front of it, and only a URL that still carries a scheme is parsed.
+ * **The scheme and the query are part of it.** A page fetched over http and
+ * the same page fetched over https are two pages, and `?page=1` and
+ * `?page=2` are two pages - so the directory carries both, and the near
+ * match cannot carry a verdict from one to the other.
+ *
+ * **A normalized URL has no trailing slash.** The cache remembers a URL by
+ * the page it names, and that form carries no `https://` - so the scheme is
+ * read off the front of it, and only a URL that still carries a scheme is
+ * parsed.
  */
 export function urlDirectory(url: string): string {
   const withoutScheme = url.replace(/^[a-z]+:\/\//i, "");
   const slash = withoutScheme.indexOf("/");
   if (slash === -1) return withoutScheme.toLowerCase();
   const host = withoutScheme.slice(0, slash);
-  const rest = withoutScheme.slice(slash + 1).split("?")[0];
-  const parts = rest.split("/").filter(Boolean);
-  return `${host.toLowerCase()}/${parts.slice(0, -1).join("/")}`;
+  const rest = withoutScheme.slice(slash + 1);
+  const path = rest.split("?")[0];
+  const query = rest.includes("?") ? rest.slice(rest.indexOf("?") + 1) : "";
+  const parts = path.split("/").filter(Boolean);
+  return `${host.toLowerCase()}/${parts.slice(0, -1).join("/")}${query ? `?${query}` : ""}`;
 }
 
 /**
@@ -381,10 +420,15 @@ export function cacheKey(parts: {
 /**
  * A URL, reduced to what says which page it is.
  *
- * **The host and the path say which page; the rest says which view of it.** A
- * trailing slash and the order of the query parameters are the same page
- * written twice, so they are folded away - and the query's values stay, because
- * `?page=1` and `?page=2` are two different pages.
+ * **The scheme, the host and the path say which page; the rest says which
+ * view of it.** A trailing slash and the order of the query parameters are
+ * the same page written twice, so they are folded away - and the query's
+ * values stay, because `?page=1` and `?page=2` are two different pages.
+ *
+ * **The scheme stays.** `http://example.com/x` and `https://example.com/x`
+ * are two different pages - they are fetched over different transports, and
+ * the host's own wildcard keeps them apart - so the scheme is part of what
+ * the page is.
  *
  * **The fragment is dropped.** It is never sent to the server, so two URLs
  * that differ only in it fetch the same thing.
@@ -396,7 +440,8 @@ export function normalizeUrl(url: string): string {
       a === b ? av.localeCompare(bv) : a.localeCompare(b),
     );
     const search = query.map(([key, value]) => `${key}=${value}`).join("&");
-    return `${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, "")}${search ? `?${search}` : ""}`;
+    const scheme = parsed.protocol.toLowerCase().replace(/:$/, "");
+    return `${scheme}://${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, "")}${search ? `?${search}` : ""}`;
   } catch {
     return normalize(url);
   }
@@ -423,7 +468,7 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
   // **The acts the reviewer refused.** A refusal is not an answer, so it is
   // never served - but it is a fact, and it stops the act from being served
   // by an allowance made for something else.
-  const denied = new Map<string, number>();
+  const denied = new Map<string, { subject: string; kind: CacheKind; expiresAt: number }>();
 
   const alive = (entry: CacheEntry) => entry.expiresAt > Date.now();
 
@@ -464,6 +509,42 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
     return entry;
   };
 
+  /**
+   * Whether an act is one the reviewer refused.
+   *
+   * **A refusal covers the acts that are the same act.** The exact subject is
+   * the first thing checked, but a refusal for `terraform destroy --force`
+   * has to cover `terraform destroy -force` too - so a refusal is also
+   * checked against the acts it is alike to. Without that, a refused command
+   * comes back one spelling later and is served by an allowance.
+   *
+   * **A refusal lives as long as the longest allowance.** An allowance grows
+   * with how often its command is run, so a refusal that expired sooner
+   * would be the weaker half of the pair - and the act would be served the
+   * moment the refusal lapsed.
+   */
+  const refused = (kind: CacheKind, subject: string, sessionID: string): boolean => {
+    const exactKey = deniedKey(kind, subject, sessionID);
+    const exact = denied.get(exactKey);
+    if (exact) {
+      if (exact.expiresAt > Date.now()) return true;
+      denied.delete(exactKey);
+    }
+    for (const [key, record] of [...denied.entries()]) {
+      if (record.expiresAt <= Date.now()) {
+        denied.delete(key);
+        continue;
+      }
+      if (!key.startsWith(`${sessionID}\u0000${kind}\u0000`)) continue;
+      // **The same act, written another way.** A shell act is compared by its
+      // verbs as well as its characters, so a refusal for one spelling
+      // covers the other.
+      if (kind === "shell" && commandVerbs(record.subject).join(" ") !== commandVerbs(subject).join(" ")) continue;
+      if (similarity(record.subject, subject) >= bar) return true;
+    }
+    return false;
+  };
+
   return {
     get(key) {
       const entry = entries.get(key);
@@ -498,17 +579,18 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
       matched.expiresAt = Date.now() + ttlForPopularity(count, base);
     },
     markDenied(kind, subject, sessionID) {
-      denied.set(deniedKey(kind, subject, sessionID), Date.now() + base);
+      // **A refusal lives as long as the longest allowance.** An allowance
+      // grows with how often its command is run, so a refusal that expired
+      // sooner would be the weaker half of the pair - and the act would be
+      // served the moment the refusal lapsed.
+      denied.set(deniedKey(kind, subject, sessionID), {
+        subject: deniedSubject(kind, subject),
+        kind,
+        expiresAt: Date.now() + MAX_TTL_MS,
+      });
     },
     isDenied(kind, subject, sessionID) {
-      const key = deniedKey(kind, subject, sessionID);
-      const at = denied.get(key);
-      if (at === undefined) return false;
-      if (at <= Date.now()) {
-        denied.delete(key);
-        return false;
-      }
-      return true;
+      return refused(kind, subject, sessionID);
     },
     clearDenied(kind, subject, sessionID) {
       denied.delete(deniedKey(kind, subject, sessionID));
@@ -534,6 +616,11 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // **A refused act is never answered from the cache.** The reviewer
         // refused it once, so it goes back to the reviewer.
         if (this.isDenied(kind, entry.command, sessionID)) continue;
+        // **An act that reaches more than one thing is never near-matched.**
+        // A patch across three files has no single subject to compare, and
+        // matching it by its first file would hand one file's verdict to a
+        // patch that touches another.
+        if ((entry.subjects?.length ?? 1) > 1) continue;
         // **A path is its own identity.** `plan.md` and `plan2.md` are alike
         // in their characters and different files on disk, and `/docs/*` and
         // `/docs2/*` are alike in their characters and different trees - so a
@@ -541,13 +628,16 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // whose identity is what they do rather than what they are named.
         if (isFileKind(kind)) {
           if (entry.command !== subject) continue;
-          if (similarity(entry.context, context) < bar) continue;
+          if (entry.context !== context) continue;
           return entry;
         }
-        // Both sides have to match: the command, and the request it was for.
+        // Both sides have to match: the command, and the context it was made
+        // under. The context is matched exactly - it carries what the user
+        // asked and what the agent last proposed, and the reviewer reads
+        // both, so a change to either is a change to what it would decide.
         const commandScore = similarity(entry.command, subject);
         if (commandScore < bestScore) continue;
-        if (similarity(entry.context, context) < bar) continue;
+        if (entry.context !== context) continue;
         // The verbs have to match too - a URL has none, so a URL is matched on
         // its own text alone.
         if (kind === "shell" && verbs.join(" ") !== commandVerbs(entry.command).join(" ")) continue;
@@ -572,24 +662,40 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         }
         if (entry.sessionID !== sessionID) continue;
         if (entry.kind !== kind) continue;
+        // **An act the reviewer refused never gets a candidate.** The refusal
+        // is about this act, and a candidate is an allowance made for
+        // something else - so the act goes back to the reviewer, whatever the
+        // model would have said.
+        if (refused(kind, subject, sessionID)) return [];
+        // **An act that reaches more than one thing is never a candidate.**
+        // Its verdict is about the whole act, and the model would be asked
+        // to match one part of it.
+        if ((entry.subjects?.length ?? 1) > 1) continue;
         // **A refused act is never a candidate.** The reviewer refused this
         // act once, so it does not get an allowance made for something else
         // - it goes to the reviewer, which judges it again.
         if (this.isDenied(kind, entry.command, sessionID)) continue;
-        // **A verdict is scoped to the request it was made under.** The
+        // **A verdict is scoped to the context it was made under.** The
         // request being served now has to be the one the candidate was
         // judged for - so a candidate made under a different request never
         // reaches the model. A verdict made under no request at all is no
         // verdict to reuse.
+        //
+        // **The context is matched exactly.** The context carries what the
+        // user asked and what the agent last proposed, and the reviewer
+        // reads both - so a change to either is a change to what the
+        // reviewer would decide, and it has to be judged again.
         if (!entry.context) continue;
-        if (similarity(entry.context, request) < bar) continue;
-        // **The mechanical gate.** Two acts may only be compared when they
-        // reach the same place and act the same way. A command matches a
-        // command with the same verbs, a URL a URL on the same site, a file a
-        // file in the same tree. Everything else never reaches the model.
+        if (entry.context !== request) continue;
+        // **The mechanical gate.** Two acts may only be compared when the
+        // candidate's place covers the act's place - the same way the host's
+        // own wildcard reads, where `/proj/*` covers `/proj/docs/*` and not
+        // the other way round. A command matches a command with the same
+        // verbs, a URL a URL on the same site, a file a file in the same
+        // tree. Everything else never reaches the model.
         if (kind === "shell" && wanted.join(" ") !== commandVerbs(entry.command).join(" ")) continue;
         if (kind === "webfetch" && urlDirectory(entry.command) !== urlDirectory(subject)) continue;
-        if (isFileKind(kind) && !samePlace(place(entry.command), place(subject))) continue;
+        if (isFileKind(kind) && !covers(place(entry.command, kind), place(subject, kind))) continue;
         found.push(entry);
         if (found.length >= limit) break;
       }
