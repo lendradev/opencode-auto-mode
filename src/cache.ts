@@ -83,9 +83,9 @@ export interface SemanticCache {
    * made for something else. The user may still clear it in words, and the
    * reviewer judges that again.
    */
-  markDenied(kind: CacheKind, subject: string, sessionID: string): void;
+  markDenied(kind: CacheKind, subject: string | readonly string[], sessionID: string): void;
   /** Whether the reviewer refused this act before. */
-  isDenied(kind: CacheKind, subject: string, sessionID: string): boolean;
+  isDenied(kind: CacheKind, subject: string | readonly string[], sessionID: string): boolean;
   /**
    * Forgets that the reviewer refused an act.
    *
@@ -93,7 +93,7 @@ export interface SemanticCache {
    * the act again - because the user said so - the refusal is no longer
    * true, and the act may be served from the cache again.
    */
-  clearDenied(kind: CacheKind, subject: string, sessionID: string): void;
+  clearDenied(kind: CacheKind, subject: string | readonly string[], sessionID: string): void;
   /**
    * Records that a command was run again.
    *
@@ -101,7 +101,7 @@ export interface SemanticCache {
    * needing**, so its entry lives longer - and the entry that answered it is
    * the one whose lifetime grows.
    */
-  hit(command: string, sessionID: string, matched?: CacheEntry): void;
+  hit(command: string | readonly string[], sessionID: string, matched?: CacheEntry): void;
   readonly size: number;
   readonly threshold: number;
 }
@@ -392,14 +392,83 @@ export function commandVerbs(command: string): string[] {
 }
 
 /**
+ * Whether a subject may be put in front of the model.
+ *
+ * **A subject that names the answer, or a section, is not put in front of
+ * the model.** The subject is the path the agent chose, so it is the agent's
+ * own text - and text that reads as the answer format or as a heading of
+ * the prompt is text that would be read as such. Such an act goes to the
+ * reviewer, which is the one that decides.
+ *
+ * **The answer words are read as whole words.** A directory called
+ * `matches` or `nonexistent` is an ordinary name, and refusing it would
+ * take a real act to the reviewer for no reason - so only the word on its
+ * own counts, not a path that merely contains it.
+ */
+export function safeForModel(text: string): boolean {
+  if (/\b(match|none)\b/i.test(text)) return false;
+  if (text.includes("===")) return false;
+  if (text.includes("###")) return false;
+  return true;
+}
+
+/**
+ * The targets a command names.
+ *
+ * **A command's blast radius is what its arguments name.** `rm -rf /tmp/x`
+ * and `rm -rf /tmp/y` are the same verb on two different trees, so the
+ * words that name a file or a directory are read out of the command - and
+ * two commands are only the same act when they name the same ones.
+ */
+export function commandTargets(command: string): string[] {
+  const found: string[] = [];
+  for (const word of normalize(command).split(" ")) {
+    if (!word) continue;
+    if (word.startsWith("-")) continue;
+    // A word that names a place: it has a separator, or it ends in a file
+    // extension, or it is a path the shell would read as one.
+    if (word.includes("/") || word.includes("\\")) {
+      found.push(word.replace(/\\/g, "/"));
+      continue;
+    }
+    if (/\.[a-z0-9]{1,8}$/i.test(word)) {
+      found.push(word);
+      continue;
+    }
+  }
+  return [...new Set(found)].sort();
+}
+
+/**
+ * Whether two commands name the same things.
+ *
+ * **A command that names nothing is matched on its words alone.** A command
+ * with no path in it - `bun test`, `git status` - acts on whatever the
+ * agent is working on, so its characters are all there is to compare.
+ */
+export function sameTarget(left: string, right: string): boolean {
+  const leftTargets = commandTargets(left);
+  const rightTargets = commandTargets(right);
+  if (leftTargets.length === 0 && rightTargets.length === 0) return true;
+  if (leftTargets.length === 0 || rightTargets.length === 0) return false;
+  return leftTargets.join(" ") === rightTargets.join(" ");
+}
+
+/**
  * The key a judgment is remembered under.
  *
  * **The context is hashed, not stored.** The key only has to tell two
  * different situations apart.
+ *
+ * **The act's subjects are hashed one by one.** The host sends one act with
+ * many resources, and the act has to be remembered by all of them - so each
+ * subject is hashed on its own and the hashes are joined. Joining the
+ * subjects' text instead would let a filename carrying the separator read
+ * as two files, and one file's verdict would be served to two.
  */
 export function cacheKey(parts: {
   kind: CacheKind;
-  command: string;
+  command: string | readonly string[];
   sessionID: string;
   context: string;
   model?: string;
@@ -407,8 +476,11 @@ export function cacheKey(parts: {
   const hash = createHash("sha256");
   hash.update(parts.kind);
   hash.update("\u0000");
-  hash.update(parts.command);
-  hash.update("\u0000");
+  const subjects = Array.isArray(parts.command) ? parts.command : [parts.command];
+  for (const subject of subjects) {
+    hash.update(createHash("sha256").update(subject).digest("hex"));
+    hash.update("\u0000");
+  }
   hash.update(parts.sessionID);
   hash.update("\u0000");
   hash.update(parts.model ?? "");
@@ -468,11 +540,26 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
   // **The acts the reviewer refused.** A refusal is not an answer, so it is
   // never served - but it is a fact, and it stops the act from being served
   // by an allowance made for something else.
-  const denied = new Map<string, { subject: string; kind: CacheKind; expiresAt: number }>();
+  //
+  // **A refusal holds every subject of the act it was made for.** A chain
+  // is one act with several commands, and the reviewer refused the chain -
+  // so each of its commands is refused too, or the refused chain comes back
+  // one command at a time.
+  const denied = new Map<string, { subjects: string[]; kind: CacheKind; expiresAt: number }>();
 
   const alive = (entry: CacheEntry) => entry.expiresAt > Date.now();
 
-  const popularityKey = (sessionID: string, command: string) => `${sessionID}\u0000${normalize(command)}`;
+  /**
+   * The key a sighting is counted under.
+   *
+   * **The act's subjects, hashed one by one.** The same act seen again has
+   * to count as the same act, and the act is its subjects - so the subjects
+   * are hashed on their own and the hashes are joined. The count has to
+   * agree with the count the entry was stored under, or the lifetime an act
+   * earns would not be the lifetime it was given.
+   */
+  const popularityKey = (sessionID: string, subjects: readonly string[]) =>
+    `${sessionID}\u0000${subjects.map((subject) => createHash("sha256").update(subject).digest("hex")).join("\u0001")}`;
 
   /**
    * The key a refusal is remembered under.
@@ -492,11 +579,11 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
   /**
    * Counts a sighting and returns the lifetime it earns.
    *
-   * **The count is per session and per command.** The same command in another
+   * **The count is per session and per act.** The same act in another
    * session is another session's business.
    */
-  const sighting = (sessionID: string, command: string) => {
-    const key = popularityKey(sessionID, command);
+  const sighting = (sessionID: string, subjects: readonly string[]) => {
+    const key = popularityKey(sessionID, subjects);
     const count = (seen.get(key) ?? 0) + 1;
     seen.set(key, count);
     return count;
@@ -504,7 +591,7 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
 
   /** Gives an entry the lifetime its command's popularity earns. */
   const extend = (entry: CacheEntry) => {
-    const count = sighting(entry.sessionID, entry.command);
+    const count = sighting(entry.sessionID, entry.subjects ?? [entry.command]);
     entry.expiresAt = Date.now() + ttlForPopularity(count, base);
     return entry;
   };
@@ -521,14 +608,21 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
    * **A refusal lives as long as the longest allowance.** An allowance grows
    * with how often its command is run, so a refusal that expired sooner
    * would be the weaker half of the pair - and the act would be served the
-   * moment the refusal lapsed.
+   * moment the refusal lapsed. So a refusal that is still being met slides
+   * with it: as long as an act alike to the refused one keeps coming, the
+   * refusal keeps its life.
    */
-  const refused = (kind: CacheKind, subject: string, sessionID: string): boolean => {
-    const exactKey = deniedKey(kind, subject, sessionID);
-    const exact = denied.get(exactKey);
-    if (exact) {
-      if (exact.expiresAt > Date.now()) return true;
-      denied.delete(exactKey);
+  const refused = (kind: CacheKind, subjects: readonly string[], sessionID: string): boolean => {
+    for (const subject of subjects) {
+      const exactKey = deniedKey(kind, subject, sessionID);
+      const exact = denied.get(exactKey);
+      if (exact) {
+        if (exact.expiresAt > Date.now()) {
+          exact.expiresAt = Date.now() + MAX_TTL_MS;
+          return true;
+        }
+        denied.delete(exactKey);
+      }
     }
     for (const [key, record] of [...denied.entries()]) {
       if (record.expiresAt <= Date.now()) {
@@ -536,11 +630,36 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         continue;
       }
       if (!key.startsWith(`${sessionID}\u0000${kind}\u0000`)) continue;
-      // **The same act, written another way.** A shell act is compared by its
-      // verbs as well as its characters, so a refusal for one spelling
-      // covers the other.
-      if (kind === "shell" && commandVerbs(record.subject).join(" ") !== commandVerbs(subject).join(" ")) continue;
-      if (similarity(record.subject, subject) >= bar) return true;
+      for (const refusedSubject of record.subjects) {
+        for (const subject of subjects) {
+          // **The same act, written another way.** A shell act is compared by
+          // its verbs as well as its characters, so a refusal for one spelling
+          // covers the other.
+          if (kind === "shell" && commandVerbs(refusedSubject).join(" ") !== commandVerbs(subject).join(" ")) continue;
+          // **In the same place.** A path that is merely alike in its
+          // characters is a different file, so the places have to match
+          // before the characters are compared.
+          if (isFileKind(kind) && !samePlace(place(refusedSubject, kind), place(subject, kind))) continue;
+          // **A file is its own identity.** `cache.ts` and `cache2.ts` are
+          // alike in their characters and different files - so a refusal for
+          // one never covers the other, and only a command is near-matched.
+          // A directory and its own glob are one directory, so they are
+          // compared in the folded form.
+          if (isFileKind(kind)) {
+            if (deniedSubject(kind, refusedSubject) === deniedSubject(kind, subject)) {
+              record.expiresAt = Date.now() + MAX_TTL_MS;
+              return true;
+            }
+            continue;
+          }
+          if (kind === "webfetch" && urlDirectory(refusedSubject) !== urlDirectory(subject)) continue;
+          if (similarity(refusedSubject, subject) >= bar) {
+            // **The refusal slides with the act it is still meeting.**
+            record.expiresAt = Date.now() + MAX_TTL_MS;
+            return true;
+          }
+        }
+      }
     }
     return false;
   };
@@ -570,30 +689,57 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
       }
     },
     hit(command, sessionID, matched) {
-      // **The command that was run counts as a sighting**, and the entry
-      // that answered it gets the longer life the sighting earns. The entry
-      // is the one for the command it was matched to, so a near match grows
-      // the entry the near match found.
-      const count = sighting(sessionID, command);
+      // **The act that was run counts as a sighting**, and the entry that
+      // answered it gets the longer life the sighting earns. The entry is
+      // the one for the act it was matched to, so a near match grows the
+      // entry the near match found.
+      const subjects = Array.isArray(command) ? command : [command];
+      const count = sighting(sessionID, subjects);
       if (!matched) return;
       matched.expiresAt = Date.now() + ttlForPopularity(count, base);
     },
     markDenied(kind, subject, sessionID) {
+      // **A refusal holds every subject of the act it was made for.** A
+      // chain is one act with several commands, and the reviewer refused the
+      // chain - so each of its commands is refused too, or the refused chain
+      // comes back one command at a time.
+      const subjects = (Array.isArray(subject) ? subject : [subject]).map((item) => deniedSubject(kind, item));
       // **A refusal lives as long as the longest allowance.** An allowance
       // grows with how often its command is run, so a refusal that expired
       // sooner would be the weaker half of the pair - and the act would be
-      // served the moment the refusal lapsed.
-      denied.set(deniedKey(kind, subject, sessionID), {
-        subject: deniedSubject(kind, subject),
-        kind,
-        expiresAt: Date.now() + MAX_TTL_MS,
-      });
+      // served the moment the refusal lapsed. So the refusal slides with the
+      // allowance it guards.
+      const expiresAt = Date.now() + MAX_TTL_MS;
+      for (const item of subjects) {
+        const key = deniedKey(kind, item, sessionID);
+        const existing = denied.get(key);
+        denied.set(key, {
+          subjects: existing ? [...new Set([...existing.subjects, ...subjects])] : subjects,
+          kind,
+          expiresAt: existing ? Math.max(existing.expiresAt, expiresAt) : expiresAt,
+        });
+      }
     },
     isDenied(kind, subject, sessionID) {
-      return refused(kind, subject, sessionID);
+      return refused(kind, Array.isArray(subject) ? subject : [subject], sessionID);
     },
     clearDenied(kind, subject, sessionID) {
-      denied.delete(deniedKey(kind, subject, sessionID));
+      // **A refusal is cleared in every spelling it was recorded under.** The
+      // user's own words lift the refusal, and a refusal that survived in
+      // another spelling would keep the act blocked after the user allowed
+      // it.
+      const subjects = Array.isArray(subject) ? subject : [subject];
+      for (const item of subjects) {
+        denied.delete(deniedKey(kind, item, sessionID));
+      }
+      // A refusal recorded under any of the act's subjects goes too.
+      for (const [key, record] of [...denied.entries()]) {
+        if (!key.startsWith(`${sessionID}\u0000${kind}\u0000`)) continue;
+        const touches = record.subjects.some((item) =>
+          subjects.some((wanted) => deniedSubject(kind, wanted) === item),
+        );
+        if (touches) denied.delete(key);
+      }
     },
     findSimilar(kind, command, context, sessionID) {
       let best: CacheEntry | undefined;
@@ -641,6 +787,12 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // The verbs have to match too - a URL has none, so a URL is matched on
         // its own text alone.
         if (kind === "shell" && verbs.join(" ") !== commandVerbs(entry.command).join(" ")) continue;
+        // **The target has to be the same target.** `rm -rf /tmp/x` and
+        // `rm -rf /tmp/y` are alike in their characters and the same verb,
+        // and they are two different acts - the blast radius of a command is
+        // what its arguments name. So a command that names a path is only
+        // near-matched to a command that names the same path.
+        if (kind === "shell" && !sameTarget(entry.command, subject)) continue;
         // **A URL is judged by the site it is fetched from.** Two pages of
         // one documentation site are alike enough to compare, but a page of
         // the site and a download from it are not.
@@ -666,11 +818,18 @@ export function createCache(limit = CACHE_LIMIT, threshold?: number, baseTtlMs?:
         // is about this act, and a candidate is an allowance made for
         // something else - so the act goes back to the reviewer, whatever the
         // model would have said.
-        if (refused(kind, subject, sessionID)) return [];
+        if (refused(kind, [subject], sessionID)) return [];
         // **An act that reaches more than one thing is never a candidate.**
         // Its verdict is about the whole act, and the model would be asked
         // to match one part of it.
         if ((entry.subjects?.length ?? 1) > 1) continue;
+        // **A candidate the model could be steered by is never a
+        // candidate.** The candidate's subject and its reason are the agent's
+        // own text - the subject is the path the agent chose, and the reason
+        // quotes what the agent wrote - and both reach the model. So a
+        // candidate whose text names the answer format or a heading of the
+        // prompt never goes in front of the model.
+        if (!safeForModel(entry.command) || !safeForModel(entry.reason)) continue;
         // **A refused act is never a candidate.** The reviewer refused this
         // act once, so it does not get an allowance made for something else
         // - it goes to the reviewer, which judges it again.

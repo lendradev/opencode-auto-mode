@@ -99,6 +99,42 @@ function fileTargets(resources: readonly string[]): string[] {
   return resources.filter((resource) => typeof resource === "string" && resource.length > 0);
 }
 
+/**
+ * One shell command, classified on its own.
+ *
+ * **A command is judged by what it does.** A pattern it matches is a deny, a
+ * chain or a redirect is a review, and a read-only command is an allow -
+ * anything else is a review, because the reviewer is the one that knows the
+ * user's intent.
+ */
+function classifyCommand(command: string): Classification {
+  if (!command) return { tier: "auto-allow", reason: "empty command" };
+
+  for (const pattern of AUTO_BLOCKED_SHELL) {
+    if (pattern.test(command)) {
+      return {
+        tier: "auto-deny",
+        reason: `matches dangerous pattern: ${pattern.source}`,
+      };
+    }
+  }
+
+  if (hasShellMetacharacters(command)) {
+    return { tier: "review", reason: "chained or redirected command evaluated as one action" };
+  }
+
+  for (const pattern of AUTO_ALLOWED_SHELL) {
+    if (pattern.test(command)) {
+      return { tier: "auto-allow", reason: "safe read-only command" };
+    }
+  }
+
+  return { tier: "review", reason: "unrecognized command" };
+}
+
+/**
+ * The tiered classification of an act.
+ */
 export function classify(
   action: string,
   resources: readonly string[],
@@ -109,29 +145,20 @@ export function classify(
   }
 
   if (action === "shell") {
-    const command = resources[0] ?? "";
-    if (!command) return { tier: "auto-allow", reason: "empty command" };
-
-    for (const pattern of AUTO_BLOCKED_SHELL) {
-      if (pattern.test(command)) {
-        return {
-          tier: "auto-deny",
-          reason: `matches dangerous pattern: ${pattern.source}`,
-        };
-      }
+    // **Every command in the act is classified.** The host sends one act
+    // with one resource per command it found - a chain is one act - so a
+    // chain whose second command is `rm -rf /` is as dangerous as a chain
+    // whose first command is. The first one alone would answer for the rest.
+    if (resources.length === 0) return { tier: "auto-allow", reason: "empty command" };
+    let worst: Classification = { tier: "auto-allow", reason: "safe read-only command" };
+    for (const command of resources) {
+      const one = classifyCommand(command);
+      // **The strongest answer wins.** A deny anywhere in the act denies the
+      // act, and a command nobody recognised sends the act to the reviewer.
+      if (one.tier === "auto-deny") return one;
+      if (one.tier === "review" && worst.tier === "auto-allow") worst = one;
     }
-
-    if (hasShellMetacharacters(command)) {
-      return { tier: "review", reason: "chained or redirected command evaluated as one action" };
-    }
-
-    for (const pattern of AUTO_ALLOWED_SHELL) {
-      if (pattern.test(command)) {
-        return { tier: "auto-allow", reason: "safe read-only command" };
-      }
-    }
-
-    return { tier: "review", reason: "unrecognized command" };
+    return worst;
   }
 
   if (SAFE_TOOL_ACTIONS.has(action)) {

@@ -175,8 +175,8 @@ export function requestContext(messages: unknown[]): string {
 }
 
 /**
- * The context a verdict is remembered under: what the user asked, and what
- * the agent last proposed.
+ * The context a verdict is remembered under: what the user asked, what the
+ * agent last proposed, and what the agent last did.
  *
  * **The reviewer reads the whole transcript, so the cache has to see what
  * the transcript changed.** The reviewer is told to read the agent's own
@@ -184,6 +184,13 @@ export function requestContext(messages: unknown[]): string {
  * what the agent is about to do changes what the reviewer would decide.
  * The user's newest message alone would not see that, and a verdict made
  * under the older proposal would be served under the newer one.
+ *
+ * **The last tool call is carried too.** The reviewer's prompt says to
+ * evaluate the payload when the agent wrote a file and now runs it - so a
+ * payload that was rewritten is a change to what the reviewer would decide,
+ * and the cache has to see it. The call is carried as a digest of its name
+ * and its input, so a rewritten payload changes the context and the act is
+ * judged again.
  *
  * **The agent's last words, not all of them.** The prose grows with every
  * turn, and a context built from the whole of it would change on every
@@ -197,4 +204,26 @@ export function verdictContext(messages: unknown[]): string {
   const proposals = turns.filter((turn) => turn.role === "assistant");
   const proposal = proposals.at(-1)?.text.trim() ?? "";
   return `${request}\n--\n${proposal}`;
+}
+
+/**
+ * The context a verdict about a command is remembered under.
+ *
+ * **A command runs what the agent wrote, so the last call is carried.** The
+ * reviewer's prompt says to evaluate the payload when the agent wrote a file
+ * and now runs it - so a payload that was rewritten between the two is a
+ * change to what the reviewer would decide. The call is carried as its
+ * name and its input, so a rewritten payload changes the context and the
+ * command is judged again.
+ *
+ * **Only a command needs this.** A file act's own target is its payload, so
+ * the act itself carries what the reviewer would look at. Carrying the last
+ * call for every act would change the context on every step of a task and
+ * the cache would answer nothing.
+ */
+export function shellVerdictContext(messages: unknown[]): string {
+  const turns = collectTurns(messages);
+  const calls = turns.filter((turn) => turn.role === "tool");
+  const last = calls.at(-1)?.text ?? "";
+  return `${verdictContext(messages)}\n--\n${last}`;
 }

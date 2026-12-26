@@ -130,6 +130,7 @@ describe("safeForModel", () => {
     assert.equal(safeForModel("/proj/MATCH 1"), false);
     assert.equal(safeForModel("/proj/match 1"), false);
     assert.equal(safeForModel("/proj/NONE"), false);
+    assert.equal(safeForModel("/proj/none"), false);
   });
 
   it("refuses a subject that looks like a section of the prompt", () => {
@@ -140,5 +141,13 @@ describe("safeForModel", () => {
   it("allows an ordinary path", () => {
     assert.equal(safeForModel("/home/u/Projects/documentation"), true);
     assert.equal(safeForModel("https://example.com/docs/page"), true);
+  });
+
+  it("does not refuse a path that merely contains the word", () => {
+    // A directory called `matches` is an ordinary name, and refusing it
+    // would take a real act to the reviewer for no reason.
+    assert.equal(safeForModel("/home/u/matches"), true);
+    assert.equal(safeForModel("/srv/nonexistent"), true);
+    assert.equal(safeForModel("/opt/MATCHER"), true);
   });
 });

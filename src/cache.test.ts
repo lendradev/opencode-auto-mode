@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   cacheKey,
+  commandTargets,
   commandVerbs,
   comparableSubject,
   createCache,
@@ -10,6 +11,7 @@ import {
   place,
   resolveThreshold,
   samePlace,
+  sameTarget,
   similarity,
   ttlForPopularity,
   urlDirectory,
@@ -35,6 +37,31 @@ describe("cache", () => {
 
   it("a redirection is not a verb", () => {
     assert.deepEqual(commandVerbs("bun test > out.log"), ["bun"]);
+  });
+
+  it("the targets a command names are read out of it", () => {
+    // The blast radius of a command is what its arguments name.
+    assert.deepEqual(commandTargets("rm -rf /tmp/x"), ["/tmp/x"]);
+    assert.deepEqual(commandTargets("cat config.json"), ["config.json"]);
+    assert.deepEqual(commandTargets("bun test"), []);
+    // A flag is not a target.
+    assert.deepEqual(commandTargets("ls -la /tmp"), ["/tmp"]);
+  });
+
+  it("two commands that name different things are not the same act", () => {
+    // `rm -rf /tmp/x` and `rm -rf /tmp/y` are alike in their characters and
+    // the same verb, and they are two different acts.
+    assert.equal(sameTarget("rm -rf /tmp/x", "rm -rf /tmp/y"), false);
+    // A command that names nothing is matched on its words alone.
+    assert.equal(sameTarget("bun test", "bun test --watch"), true);
+    // A command that names something is not the same as one that names
+    // nothing.
+    assert.equal(sameTarget("ls -la", "ls -la /tmp"), false);
+  });
+
+  it("a command that names the same thing is the same act", () => {
+    assert.equal(sameTarget("rm -rf /tmp/x", "rm -rf /tmp/x"), true);
+    assert.equal(sameTarget("terraform destroy --force", "terraform destroy -force"), true);
   });
 
   it("the threshold only takes a number in range", () => {
@@ -383,6 +410,33 @@ describe("the refusal registry", () => {
     assert.equal(cache.isDenied("external_directory", "/docs/public/*", "s1"), false);
   });
 
+  it("a refused chain refuses each of its commands", () => {
+    const cache = createCache();
+    // A chain is one act with several commands, and the reviewer refused
+    // the chain - so each of its commands is refused too.
+    cache.markDenied("shell", ["rm -rf /tmp/x", "echo done"], "s1");
+    assert.equal(cache.isDenied("shell", ["rm -rf /tmp/x", "echo done"], "s1"), true);
+    assert.equal(cache.isDenied("shell", ["rm -rf /tmp/x"], "s1"), true);
+    assert.equal(cache.isDenied("shell", ["echo done"], "s1"), true);
+  });
+
+  it("a refusal for one file is not a refusal for a file that only looks like it", () => {
+    const cache = createCache();
+    cache.markDenied("edit", ["/repo/src/cache.ts"], "s1");
+    // A different file, alike in its characters.
+    assert.equal(cache.isDenied("edit", ["/repo/src/cache2.ts"], "s1"), false);
+    // The same file.
+    assert.equal(cache.isDenied("edit", ["/repo/src/cache.ts"], "s1"), true);
+  });
+
+  it("a refusal is cleared in every spelling it was recorded under", () => {
+    const cache = createCache();
+    cache.markDenied("shell", ["npm run build2"], "s1");
+    assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), true);
+    cache.clearDenied("shell", ["npm run build2"], "s1");
+    assert.equal(cache.isDenied("shell", ["npm run build2"], "s1"), false);
+  });
+
   it("a refusal covers the same act written another way", () => {
     const cache = createCache();
     cache.markDenied("shell", "terraform destroy --force", "s1");
@@ -434,8 +488,16 @@ describe("an act that reaches more than one thing", () => {
       expiresAt: 0,
     });
     // The act now touches that file and another one.
-    const key = cacheKey({ kind: "edit", command: "src/safe.ts | src/evil.ts", sessionID: "s1", context: "ctx" });
+    const key = cacheKey({ kind: "edit", command: ["src/safe.ts", "src/evil.ts"], sessionID: "s1", context: "ctx" });
     assert.equal(cache.get(key), undefined);
+  });
+
+  it("two acts that differ only in how their subjects are joined are two acts", () => {
+    // A file whose name carries the separator must not read as two files -
+    // or one file's verdict would be served to a patch over two.
+    const one = cacheKey({ kind: "edit", command: ["src/safe.ts | src/evil.ts"], sessionID: "s1", context: "ctx" });
+    const two = cacheKey({ kind: "edit", command: ["src/safe.ts", "src/evil.ts"], sessionID: "s1", context: "ctx" });
+    assert.notEqual(one, two);
   });
 
   it("is never near-matched", () => {

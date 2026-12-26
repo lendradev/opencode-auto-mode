@@ -4,7 +4,7 @@ import { blockedProgramCommand, classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { Stats } from "./stats.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
-import { extractTranscript, requestContext, verdictContext } from "./transcript.js";
+import { extractTranscript, requestContext, shellVerdictContext, verdictContext } from "./transcript.js";
 import { cacheKey, comparableSubject, createCache, type CacheEntry, type CacheKind, type SemanticCache } from "./cache.js";
 import { buildMatchPrompt, MATCH_TIMEOUT_MS, MAX_CANDIDATES, parseMatch, safeForModel, shownCandidates } from "./semantic.js";
 import { MAX_CODE_CHARS, MAX_CODE_IN_ASK, ProgramVerdicts, programCode, toolSummary, trimCode } from "./program.js";
@@ -242,11 +242,15 @@ async function evaluate(
   // asked and what the agent last proposed - the two things the reviewer
   // reads that decide whether the act was authorized. A change to either is
   // a change to what the reviewer would decide, so the act is judged again.
-  const context = messages ? verdictContext(messages) : "";
+  //
+  // **A command also carries the last call the agent made.** A command runs
+  // what the agent wrote, so a payload that was rewritten since the last
+  // verdict is a change to what the reviewer would decide.
+  const context = messages ? (kind === "shell" ? shellVerdictContext(messages) : verdictContext(messages)) : "";
   const key = cacheable
     ? cacheKey({
         kind,
-        command: subject,
+        command: subjects,
         sessionID: event.sessionID,
         context,
         model: deps.reviewerModel ? `${deps.reviewerModel.providerID}/${deps.reviewerModel.id}` : "",
@@ -254,11 +258,10 @@ async function evaluate(
     : "";
 
   if (cacheable) {
-    const command = event.resources.join(" | ");
     // **A refused act is never answered from the cache.** The reviewer
     // refused this act once, so it goes back to the reviewer - which judges
     // it again, and judges the user's words that may have cleared it.
-    if (deps.cache.isDenied(kind, subject, event.sessionID)) {
+    if (deps.cache.isDenied(kind, subjects, event.sessionID)) {
       log.logJSON("cache skip", { sessionID: event.sessionID, action: kind, reason: "previously denied" });
     } else {
       // **The exact act in the exact request.** This is the repeat that
@@ -269,7 +272,7 @@ async function evaluate(
         event.message = `auto-approved (cached): ${exact.reason}`;
         // **A command the agent runs again is a command this task keeps
         // needing**, so its entry lives longer.
-        deps.cache.hit(command, event.sessionID, exact);
+        deps.cache.hit(subjects, event.sessionID, exact);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "exact", action: kind });
         record("allow", true);
         return;
@@ -287,7 +290,7 @@ async function evaluate(
       if (similar) {
         event.effect = "allow";
         event.message = `auto-approved (cached): ${similar.reason}`;
-        deps.cache.hit(command, event.sessionID, similar);
+        deps.cache.hit(subjects, event.sessionID, similar);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "similar", action: kind });
         record("allow", true);
         return;
@@ -324,7 +327,7 @@ async function evaluate(
       if (matched) {
         event.effect = "allow";
         event.message = `auto-approved (semantic cache): ${matched.reason}`;
-        deps.cache.hit(event.resources.join(" | "), event.sessionID, matched);
+        deps.cache.hit(subjects, event.sessionID, matched);
         log.logJSON("cache hit", { sessionID: event.sessionID, kind: "semantic", action: kind });
         record("allow", true, { semantic: true });
         return;
@@ -356,7 +359,7 @@ async function evaluate(
     // **An allowance clears the refusal.** The user's words can clear a
     // refusal, and the reviewer has just applied that - so the act is no
     // longer one the reviewer refused, and it may be served from the cache.
-    deps.cache.clearDenied(kind, subject, event.sessionID);
+    deps.cache.clearDenied(kind, subjects, event.sessionID);
     log.logJSON("cache set", { sessionID: event.sessionID, action: kind, command: subject });
   }
 
@@ -364,7 +367,7 @@ async function evaluate(
   // served - the act goes back to the reviewer - but it stops the act from
   // being served by an allowance made for something else.
   if (cacheable && verdict === "deny") {
-    deps.cache.markDenied(kind, subject, event.sessionID);
+    deps.cache.markDenied(kind, subjects, event.sessionID);
     log.logJSON("cache denied", { sessionID: event.sessionID, action: kind, command: subject });
   }
 

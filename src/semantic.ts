@@ -67,15 +67,13 @@ function subjectLine(text: string): string {
  * own text - and text that reads as the answer format or as a heading of
  * the prompt is text that would be read as such. Such an act goes to the
  * reviewer, which is the one that decides.
+ *
+ * **The answer words are read as whole words.** A directory called
+ * `matches` or `nonexistent` is an ordinary name, and refusing it would
+ * take a real act to the reviewer for no reason - so only the word on its
+ * own counts, not a path that merely contains it.
  */
-export function safeForModel(text: string): boolean {
-  const upper = text.toUpperCase();
-  if (upper.includes("MATCH")) return false;
-  if (upper.includes("NONE")) return false;
-  if (text.includes("===")) return false;
-  if (text.includes("###")) return false;
-  return true;
-}
+export { safeForModel } from "./cache.js";
 
 /**
  * The prompt the model reads.
