@@ -158,7 +158,19 @@ async function evaluate(
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
   });
-  log.logJSON("classification", { ...classification, effect: event.effect });
+
+  // **What an act reaches is what it is remembered under.** A command is
+  // remembered by the command, a URL by the page, a file by the path, and a
+  // directory by the directory it opens - so two acts share a verdict only
+  // when they reach the same subject.
+  const kind = cacheKindOf(event.action);
+  const cacheable = kind !== undefined && typeof event.resources[0] === "string";
+  const subject = cacheable ? subjectFor(kind, event.resources[0] as string) : "";
+
+  // **The subject is in the log.** The subject is what an act is remembered
+  // under, so without it the log says how often an act was reviewed and not
+  // whether the cache could have answered it.
+  log.logJSON("classification", { ...classification, effect: event.effect, subject: cacheable ? subject : undefined });
 
   const tier = classification.tier === "auto-allow" ? 1 : classification.tier === "auto-deny" ? 2 : 3;
 
@@ -209,14 +221,6 @@ async function evaluate(
       return;
     }
   }
-
-  // **What an act reaches is what it is remembered under.** A command is
-  // remembered by the command, a URL by the page, a file by the path, and a
-  // directory by the directory it opens - so two acts share a verdict only
-  // when they reach the same subject.
-  const kind = cacheKindOf(event.action);
-  const cacheable = kind !== undefined && typeof event.resources[0] === "string";
-  const subject = cacheable ? subjectFor(kind, event.resources[0] as string) : "";
 
   let messages: unknown[] | undefined;
   if (cacheable) {
