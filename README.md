@@ -305,7 +305,8 @@ approved?
 - **The tier asks the model you gave it.** Set `"cachingModel"` and the tier
   asks that model; leave it out and it asks the reviewer's model. The tier
   only picks a candidate, so it does not need the reviewer's judgement — and
-  a cheap fast model is the point of a cache.
+  a cheap fast model is the point of a cache. The reviewer stays on its own
+  model, so the same act is judged the same way however the two are served.
 
 **A refusal is remembered as a fact, not as an answer.** It is never served,
 but it stops the act from being served by an allowance made for something
